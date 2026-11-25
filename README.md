@@ -1,11 +1,12 @@
-# netstatus
+# nettmon
 
-The network's state, for alerts and at a glance: a daemon that polls the devices and publishes what it finds
-to MQTT, and the command-line tools for ports, PoE and wifi that it shares its code with.
+The network's state, for alerts, at a glance and for the record: a daemon that polls the devices, publishes what it
+finds to MQTT and checks it against what normal looks like; and the command-line tools for ports, PoE and wifi that
+it shares its code with.
 
 | | |
 |---|---|
-| **netstatusd** | polls each configured device over SNMP every 30 s and publishes its state, retained, to `network/<host>` |
+| **nettmon** | polls each configured device over SNMP every 30 s; publishes its state and its ports' (link, speed, PoE, traffic, errors, supply), and checks the expectations |
 | `port-status.js` | every switch and router port in one table: link, speed, PoE, traffic, RouterOS and RouterBOOT versions, supply voltage |
 | `poe-mikrotik.js` | one MikroTik's ports and PoE in detail; turns PoE on, off or power-cycles it, enables and disables ports |
 | `wifi-status.js` | every AP's radios and clients in one view, with signal and rates (`--rssi` for the Edimax's signal over SSH) |
@@ -15,56 +16,112 @@ to MQTT, and the command-line tools for ports, PoE and wifi that it shares its c
 
 Each tool has a header comment with its usage, and `help`.
 
-## Alerts
+One of a small family of MQTT monitor daemons (hostmon, connmon, nasmon, ...) publishing under `system/`.
 
-netstatusd raises no alerts itself. mqtt-watchdog already turns JSON on MQTT into ntfy and email notifications,
-with hold times, reminders and recovery notices, so each condition is a field in netstatusd's message and an
-`alert.N` block in the watchdog's config. On the workshop (`mqtt-watchdog-house.cfg`):
+## MQTT
 
-```
-alert.12.name=Router on UPS battery
-alert.12.topic=network/+
-alert.12.field=on_battery
-alert.12.equals=true
-```
+| topic | retained | |
+|---|---|---|
+| `system/network/devices/<host>` | yes | each device's state, every round — see below |
+| `system/network/summary` | yes | each expectation, met or not, and each group's state, every round — see below |
+| `system/network/status` | yes | `online`, or `offline` (the will) once nettmon has gone |
 
-with a `topic.N` watch on `network/<host>`: netstatusd publishes even for a device that does not answer
-(`"reachable": false`), so that topic goes quiet only if netstatusd itself stops.
-
-The message, one per device:
+A device that does not answer is still published, as `"reachable": false` with the error, so the stream only stops
+if nettmon itself does.
 
 ```json
-{ "time": "2026-11-14 13:40:00", "host": "mh-rb960pgs", "label": "rbpro", "reachable": true,
-  "os": "RouterOS", "board": "RB960PGS-PB", "version": "7.25.1", "firmware": "7.25.1", "uptime_s": 7322,
-  "temperature": 43, "voltage": 23.9, "on_battery": false, "ports_up": 5, "poe_watts": 3.3,
-  "ports": [ { "name": "uplink-annex", "alias": "LAN: annex (PoE out)", "link": "up", "speed_mbps": 1000,
-               "poe": "powered-on", "poe_watts": 3.3, "poe_fault": false }, ... ] }
+{ "timestamp": 1795600070, "host": "uh-sw8p4s", "label": "sw8p4s", "reachable": true, "os": "RouterOS",
+  "board": "CRS112-8P-4S", "version": "6.49.23", "firmware": "6.49.23", "firmware_upgrade": "6.49.23",
+  "uptime": 2917154, "temperature": 53, "voltage": 53.1, "psu1": 0, "psu2": 53.1, "ports_up": 7, "watts": 22.2,
+  "ports": [ { "name": "webcam-front", "index": 1, "link": "up", "speed": 1000, "poe": "powered-on", "watts": 6,
+               "poe_fault": false, "rx": 78334779826, "tx": 4063951531, "rx_bps": 5210344, "tx_bps": 160220,
+               "errors": 0 }, ... ] }
 ```
 
-Fields that do not apply are left out, not null: `on_battery` only for a device with a `battery-<label>`
-setting, `poe` only on a PoE port. A field absent from a message leaves mqtt-watchdog's alert on it alone.
-`poe_fault` is true for any PoE state other than disabled, waiting for a load, powered on or PoE-in detected.
-So it covers overload, short circuit, voltage or current too low, and so on. A PoE port watch is an array alert:
-`alert.N.array=ports`, `key=name`, `field=poe_fault`, `equals=true`.
+- `uptime` is seconds; `voltage` is the board's supply, or the best of its inputs (`psu1`, `psu2`, ...) on a board
+  with more than one, since it runs on whichever is fed.
+- `on_battery` only for a device with a `battery.<label>` setting: its supply below that means the mains feed is gone.
+- Per port: `speed` in Mbps (with the link up); `rx`, `tx` the byte counters (into the port from what it connects,
+  and out to it) since the device started; `rx_bps`, `tx_bps` over the last round; `errors` the error counter (in and
+  out). `poe`, `watts`, `poe_fault` only on a PoE port; `poe_fault` is any PoE state other than disabled, waiting
+  for a load, powered on or PoE-in detected (overload, short circuit, voltage or current too low, ...).
+- Fields that do not apply are left out, not null.
+
+## Expectations
+
+What normal looks like, for a device or one of its ports, as conditions on the fields published for it, so anything
+published can be expected:
+
+```
+expect.<group>.<name>=<device>[:<port>] <field><op><value> ...
+
+expect.internet.wan=rbpro:wan link==up speed==1g rx==changing tx==changing errors==steady
+expect.links.ulrikashus=rbpro:uplink-ulrikashus link==up speed==1g rx==changing errors==steady
+expect.power.mormorshus=rbpro on_battery==false
+expect.wifi.hapbelite=sw8p4s:network-wifi-mikrotik_hapbelite link==up poe==powered-on watts>2 rx==changing
+expect.gear.hapbelite=hapbelite reachable==true uptime>15m temperature<70
+```
+
+- ops: `==` `!=` `>` `<` `>=` `<=`; values: a number, `true`/`false` or a word, with units where the field has them:
+  `speed` 1g, 100m (Mbps); `uptime` 30s, 15m, 2h, 1d; `rx_bps`, `tx_bps` 500k, 10m, 1g (bits/s).
+- counters (`rx`, `tx`, `errors`): `==changing` (it moved within the window) or `==steady` (it did not), the window
+  being `changing-window` (default 5m) or its own: `rx==changing/15m` for a quiet port.
+- `<port>` is its name, or `#<ifIndex>` for a name with spaces.
+
+A failed `reachable` or `link` is **down** (the thing is gone); any other failure is **degraded** (it works, but not
+as it should: a slow link, no traffic, errors, low power, a reboot). A device that does not answer makes all its
+expectations down. A group is its worst expectation, the whole its worst group:
+
+```json
+{ "timestamp": 1795600070, "state": "degraded",
+  "groups": { "internet": "ok", "links": "degraded", "power": "ok", "wifi": "ok", "devices": "ok", "gear": "ok" },
+  "checks": [ { "id": "links.ulrikashus", "group": "links", "name": "ulrikashus", "subject": "rbpro:uplink-ulrikashus",
+                "ok": false, "state": "degraded", "since": "2026-11-25 11:02:30",
+                "problem": "speed is 100M (expected 1g); errors +14 in 5m",
+                "values": { "link": "up", "speed": 100, "rx": 28140000000, "rx_bps": 4400000, "errors": 14 } }, ... ] }
+```
+
+Failures describe themselves (`problem`); `since` is when the check entered its state; `values` are the fields its
+conditions read. A counter has a window's grace after nettmon starts before it can be "not changing".
+
+## Alerts
+
+nettmon raises no alerts itself. mqtt-watchdog already turns JSON on MQTT into ntfy and email notifications, with hold
+times, reminders and recovery notices, so it alerts on the checks (an array alert, one entity per check) and on any
+device field. On the workshop (`mqtt-watchdog-house.cfg`):
+
+```
+alert.13.name=Network down
+alert.13.topic=system/network/summary
+alert.13.array=checks
+alert.13.key=id
+alert.13.field=state
+alert.13.equals=down
+alert.13.since=since
+alert.13.details=problem,subject
+```
+
+and the same for `degraded` with a longer hold, `alert.12` on `system/network/devices/+`'s `on_battery`, and a
+`topic.N` watch on `system/network/summary`, which goes quiet only if nettmon stops.
 
 ## Configuration
 
-`netstatus.cfg`, plain `key=value`: the MQTT server and topic, the interval, the SNMP community,
-`device-<label>=<host>` for each device to poll, and `battery-<label>=<volts>` for a device fed from mains and a
-DC UPS at once. Installed as `/etc/default/netstatus`; a per-host `netstatus.<hostname>.cfg` is used instead when
-present, and is not committed.
+`nettmon.cfg`, plain `key=value`: the MQTT server and topic, the interval, the SNMP community, `device.<label>=<host>`
+for each device to poll, `battery.<label>=<volts>` for a device fed from mains and a DC UPS at once, `changing-window`
+and the `expect.<group>.<name>` lines. Installed as `/etc/default/nettmon`; a per-host `nettmon.<hostname>.cfg` is used
+instead when present, and is not committed. A config error (a bad condition, an unknown device) stops nettmon at start,
+saying which line.
 
 The tools take their credentials from the environment, as before: `ROUTEROS_USER` / `ROUTEROS_PASS` for the
-RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax. netstatusd needs none: it reads over
-SNMP only. Names for MACs come from `/opt/ostratakenebranna/devices/devices-known.conf` (`DEVICES_KNOWN`
-overrides it).
+RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax. nettmon needs none: it reads over SNMP only.
+Names for MACs come from `/opt/ostratakenebranna/devices/devices-known.conf` (`DEVICES_KNOWN` overrides it).
 
 ## Install
 
 ```
 make            # syntax check
-make test       # one round of polling, printed
-make install    # the daemon to /usr/local/lib/netstatus, the config to /etc/default/netstatus, the service
+make test       # one round of polling and the checks, printed
+make install    # the daemon to /usr/local/lib/nettmon, the config to /etc/default/nettmon, the service
 make status
 ```
 

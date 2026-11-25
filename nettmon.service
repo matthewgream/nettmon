@@ -1,12 +1,12 @@
 [Unit]
-Description=netstatus - poll the network's devices and publish their state to MQTT
-Documentation=file:/opt/netstatus/README.md
+Description=nettmon - the network's devices, ports, power and traffic on MQTT, checked against what normal looks like
+Documentation=file:/opt/nettmon/README.md
 Wants=network-online.target
 After=network-online.target mosquitto.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/netstatusd /etc/default/netstatus
+ExecStart=/usr/local/bin/nettmon /etc/default/nettmon
 Restart=on-failure
 RestartSec=30s
 MemoryMax=200M

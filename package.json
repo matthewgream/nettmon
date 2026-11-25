@@ -1,7 +1,7 @@
 {
-    "name": "netstatus",
+    "name": "nettmon",
     "version": "1.0.0",
-    "description": "poll the network's devices and publish their state to MQTT; and the port, PoE and wifi tools that share its code",
+    "description": "the network's devices, ports, power and traffic on MQTT, checked against what normal looks like; and the port, PoE and wifi tools that share its code",
     "private": true,
     "license": "CC-BY-NC-SA-4.0",
     "dependencies": {

@@ -14,7 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 
-// The scanner's own list, in the branna repo: these tools moved out of it into /opt/netstatus, so the
+// The scanner's own list, in the branna repo: these tools moved out of it into /opt/nettmon, so the
 // path is absolute rather than a sibling of this file.
 const KNOWN_DEFAULT = '/opt/ostratakenebranna/devices/devices-known.conf';
 

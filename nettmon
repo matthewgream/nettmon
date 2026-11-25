@@ -1,0 +1,396 @@
+#!/usr/bin/env node
+//
+// nettmon -- the network's devices, ports, power and traffic on MQTT, checked against what normal looks like.
+//
+// Each round (every <interval> s) reads every configured device over SNMP (port-status.js's reader: system,
+// sensors, ports, PoE, counters; no credentials, and SwOS answers too) and publishes, retained:
+//
+//   <topic>/devices/<host>   each device's state and its ports': link, speed, PoE, traffic, errors, supply
+//   <topic>/summary          each expectation (below), met or not, and each group's state: ok, degraded, down
+//   <topic>/status           online, or offline (the will) once nettmon has gone
+//
+// An expectation is what normal looks like for a device or one of its ports, as conditions on the fields
+// published for it (so anything published can be expected):
+//
+//   expect.<group>.<name>=<device>[:<port>] <field><op><value> ...
+//   expect.links.ulrikashus=rbpro:uplink-ulrikashus link==up speed==1g rx==changing errors==steady
+//
+//   ops        ==  !=  >  <  >=  <=
+//   values     a number, true/false or a word; with units where the field has them: speed 1g, 100m (Mbps);
+//              uptime 30s, 15m, 2h, 1d; rx_bps/tx_bps 500k, 10m, 1g (bits/s)
+//   counters   rx, tx, errors: ==changing (it moved within the window) or ==steady (it did not), the window
+//              being changing-window (default 5m) or given: rx==changing/15m
+//   <port>     its name, or #<ifIndex> for a name with spaces
+//
+// A failed reachable or link is down (the thing is gone); any other failure is degraded (it works, but not
+// as it should). A device that does not answer makes all its expectations down. A group is its worst
+// expectation, the whole its worst group. Failures describe themselves, in each check's "problem":
+//
+//   { "id": "links.ulrikashus", "group": "links", "name": "ulrikashus", "subject": "rbpro:uplink-ulrikashus",
+//     "ok": false, "state": "degraded", "since": "2026-11-25 11:02:30",
+//     "problem": "speed is 100M (expected 1g); errors +14 in 5m", "values": { "link": "up", "speed": 100, ... } }
+//
+// nettmon raises no alerts itself: mqtt-watchdog alerts on the checks' state (an array alert keyed by id), and
+// on any device field (on_battery), with its hold times, reminders and recovery notices. The summary is
+// published every round, so a quiet summary topic means nettmon itself has stopped.
+//
+// Changes (a device's reachability, a reboot, battery, a port's link or PoE, each check's state) go to the journal.
+//
+//   Usage:
+//     nettmon [<config>]          poll forever (default config /etc/default/nettmon)
+//     nettmon [<config>] --once   one round, printed as JSON rather than published
+//
+// Config: plain key=value, see nettmon.cfg.
+
+const fs = require('fs');
+const os = require('os');
+
+const args = process.argv.slice(2);
+const ONCE = args.includes('--once');
+const CFG_FILE = args.find((a) => !a.startsWith('--')) || '/etc/default/nettmon';
+const cfg = {};
+try {
+    for (const line of fs.readFileSync(CFG_FILE, 'utf8').split('\n')) {
+        const m = /^\s*([a-z][a-z0-9._-]*)\s*=\s*(.*?)\s*$/.exec(line);
+        if (m) cfg[m[1]] = m[2];
+    }
+} catch (e) {
+    console.error(`nettmon: ${CFG_FILE}: ${e.message}`);
+    process.exit(1);
+}
+const fail = (msg) => {
+    console.error(`nettmon: ${CFG_FILE}: ${msg}`);
+    process.exit(1);
+};
+
+// port-status.js reads the community from the environment; set it before loading it.
+if (cfg['snmp-community']) process.env.POE_COMMUNITY = cfg['snmp-community'];
+const { readDevice } = require('./port-status.js');
+
+// ---------------------------------------------------------------- units
+
+const SPEED = { '': 1, k: 0.001, m: 1, g: 1000 }; // to Mbps
+const DURATION = { '': 1, s: 1, m: 60, h: 3600, d: 86400 }; // to seconds
+const BPS = { '': 1, k: 1e3, m: 1e6, g: 1e9 }; // to bits/s
+const KIND = { speed: SPEED, uptime: DURATION, rx_bps: BPS, tx_bps: BPS };
+// a failure of these means the thing is gone (down), of anything else that it is not as it should be (degraded)
+const HARD = new Set(['reachable', 'link']);
+
+function unitValue(text, units) {
+    const m = /^(\d+(?:\.\d+)?)([a-z]?)$/i.exec(text);
+    return m && units[m[2].toLowerCase()] != null ? Number(m[1]) * units[m[2].toLowerCase()] : null;
+}
+function fmtDuration(s) {
+    s = Math.round(s);
+    const d = Math.floor(s / 86400),
+        h = Math.floor((s % 86400) / 3600),
+        m = Math.floor((s % 3600) / 60);
+    return d ? `${d}d${h}h` : h ? `${h}h${m}m` : m ? `${m}m` : `${s}s`;
+}
+function fmtBps(b) {
+    return b >= 1e9 ? `${(b / 1e9).toFixed(1)}G` : b >= 1e6 ? `${(b / 1e6).toFixed(1)}M` : b >= 1e3 ? `${(b / 1e3).toFixed(0)}k` : `${b}`;
+}
+function fmt(field, v) {
+    if (typeof v !== 'number') return String(v);
+    if (field === 'speed') return v >= 1000 ? `${v / 1000}G` : `${v}M`;
+    if (field === 'uptime') return fmtDuration(v);
+    if (field === 'rx_bps' || field === 'tx_bps') return fmtBps(v);
+    return String(v);
+}
+
+// ---------------------------------------------------------------- config
+
+const BROKER = cfg['mqtt-server'] || 'mqtt://localhost';
+const TOPIC = cfg['mqtt-topic'] || 'system/network';
+const INTERVAL = (Number(cfg['interval']) || 30) * 1000;
+const WINDOW = unitValue(cfg['changing-window'] || '5m', DURATION) || 300;
+const DEVICES = Object.entries(cfg)
+    .filter(([k, v]) => k.startsWith('device.') && v)
+    .map(([k, v]) => ({ label: k.slice('device.'.length), host: v }));
+const BATTERY = Object.fromEntries(
+    Object.entries(cfg)
+        .filter(([k, v]) => k.startsWith('battery.') && !isNaN(Number(v)))
+        .map(([k, v]) => [k.slice('battery.'.length), Number(v)])
+);
+if (!DEVICES.length) fail('no device.<label>=<host> lines');
+const LABELS = new Set(DEVICES.map((d) => d.label));
+
+function parseCondition(text, where) {
+    const m = /^([a-z][a-z0-9_]*)(==|!=|>=|<=|>|<)(.+)$/.exec(text);
+    if (!m) fail(`${where}: '${text}' is not <field><op><value>`);
+    const [, field, op, raw] = m;
+    const counter = /^(changing|steady)(?:\/(.+))?$/.exec(raw);
+    if (counter) {
+        if (op !== '==') fail(`${where}: '${text}': ${counter[1]} takes ==`);
+        const window = counter[2] ? unitValue(counter[2], DURATION) : WINDOW;
+        if (!window) fail(`${where}: '${text}': bad window`);
+        return { field, op, raw, counter: counter[1], window };
+    }
+    let value;
+    if (KIND[field]) {
+        value = unitValue(raw, KIND[field]);
+        if (value == null) fail(`${where}: '${text}': bad value for ${field}`);
+    } else if (raw === 'true' || raw === 'false') value = raw === 'true';
+    else if (/^-?\d+(\.\d+)?$/.test(raw)) value = Number(raw);
+    else {
+        if (!['==', '!='].includes(op)) fail(`${where}: '${text}': ${op} needs a number`);
+        value = raw;
+    }
+    return { field, op, raw, value };
+}
+
+const EXPECT = Object.entries(cfg)
+    .filter(([k]) => k.startsWith('expect.'))
+    .map(([k, v]) => {
+        const m = /^expect\.([a-z0-9_-]+)\.([a-z0-9_-]+)$/.exec(k);
+        if (!m) fail(`${k}: not expect.<group>.<name>`);
+        const [subject, ...conds] = v.split(/\s+/).filter(Boolean);
+        if (!subject || !conds.length) fail(`${k}: needs <device>[:<port>] and at least one condition`);
+        const colon = subject.indexOf(':');
+        const label = colon < 0 ? subject : subject.slice(0, colon);
+        if (!LABELS.has(label)) fail(`${k}: no device.${label}`);
+        return { id: `${m[1]}.${m[2]}`, group: m[1], name: m[2], subject, label, port: colon < 0 ? null : subject.slice(colon + 1), conds: conds.map((c) => parseCondition(c, k)) };
+    });
+
+// ---------------------------------------------------------------- state
+
+// mtxrPOEStatus codes that mean the port should be powering and is not (or is being refused):
+// everything but disabled (1), waiting/no-load (2), powered-on (3) and poe-in-detected (12).
+const POE_OK = new Set([1, 2, 3, 12]);
+
+const pad = (n) => String(n).padStart(2, '0');
+const localTime = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+// the last counters per port, for the rates: host#ifIndex -> { t, rx, tx }
+const lastCounters = {};
+
+function stateOf(dev, r, t) {
+    // the supply gauges by name: voltage, or psu1, psu2, ... on a board with more than one input; voltage is then
+    // the best of them, since such a board runs on whichever is fed
+    const gauges = Object.fromEntries((r.volts || []).map((g) => [g.name === 'voltage' ? 'voltage' : g.name.replace(/-voltage$/, '').replace(/[^a-z0-9]+/gi, '_'), g.volts]));
+    const supply = gauges.voltage != null ? gauges.voltage : Object.keys(gauges).length ? Math.max(...Object.values(gauges)) : null;
+    const inputs = Object.fromEntries(Object.entries(gauges).filter(([k]) => k !== 'voltage'));
+    return {
+        timestamp: Math.round(t / 1000),
+        host: dev.host,
+        label: dev.label,
+        reachable: true,
+        os: r.os,
+        board: r.board,
+        version: r.version,
+        ...(r.firmware ? { firmware: r.firmware, firmware_upgrade: r.firmwareUpgrade } : {}),
+        ...(r.uptime != null ? { uptime: Math.round(Number(r.uptime) / 100) } : {}),
+        ...(r.tempC != null ? { temperature: r.tempC } : {}),
+        ...(supply != null ? { voltage: supply, ...inputs } : {}),
+        ...(supply != null && BATTERY[dev.label] != null ? { on_battery: supply < BATTERY[dev.label] } : {}),
+        ports_up: r.portsUp,
+        ...(r.poePorts ? { watts: r.poeW } : {}),
+        ports: r.ports.map((p) => {
+            const key = `${dev.host}#${p.ifIndex}`;
+            const was = lastCounters[key];
+            const dt = was ? (t - was.t) / 1000 : 0;
+            // a counter below its last value restarted (the device rebooted, the port reset): no rate this round
+            const rate = (now, then) => (dt > 0 && now != null && then != null && now >= then ? Math.round(((now - then) * 8) / dt) : null);
+            const rxBps = was ? rate(p.rxBytes, was.rx) : null;
+            const txBps = was ? rate(p.txBytes, was.tx) : null;
+            lastCounters[key] = { t, rx: p.rxBytes, tx: p.txBytes };
+            const errors = p.rxErrors != null || p.txErrors != null ? (p.rxErrors || 0) + (p.txErrors || 0) : null;
+            return {
+                name: p.name,
+                index: p.ifIndex,
+                ...(p.alias ? { alias: p.alias } : {}),
+                link: p.link,
+                ...(p.speedMbps ? { speed: p.speedMbps } : {}),
+                ...(p.poe ? { poe: p.poeStatus.label, ...(p.power_W != null ? { watts: p.power_W } : {}), poe_fault: p.poeStatus.code != null && !POE_OK.has(p.poeStatus.code) } : {}),
+                ...(p.rxBytes != null ? { rx: p.rxBytes } : {}),
+                ...(p.txBytes != null ? { tx: p.txBytes } : {}),
+                ...(rxBps != null ? { rx_bps: rxBps } : {}),
+                ...(txBps != null ? { tx_bps: txBps } : {}),
+                ...(errors != null ? { errors } : {}),
+            };
+        }),
+    };
+}
+
+async function poll(dev) {
+    try {
+        const r = await readDevice(dev);
+        return stateOf(dev, r, Date.now());
+    } catch (e) {
+        return { timestamp: Math.round(Date.now() / 1000), host: dev.host, label: dev.label, reachable: false, error: e.message };
+    }
+}
+
+// ---------------------------------------------------------------- expectations
+
+const started = Date.now() / 1000;
+// counter histories: <subject>|<field> -> { samples: [[t, v]], changed: t }; changed starts at nettmon's start, so
+// a counter has a window's grace before it can be 'not changing'
+const history = {};
+const SPAN = Math.max(WINDOW, ...EXPECT.flatMap((e) => e.conds.filter((c) => c.counter).map((c) => c.window))) + INTERVAL / 1000;
+
+function subjectOf(e, byLabel) {
+    const dev = byLabel[e.label];
+    if (!dev || !dev.reachable) return { problem: `${e.label} unreachable${dev && dev.error ? `: ${dev.error}` : ''}` };
+    if (!e.port) return { obj: dev };
+    const port = e.port.startsWith('#') ? dev.ports.find((p) => p.index === Number(e.port.slice(1))) : dev.ports.find((p) => p.name === e.port);
+    return port ? { obj: port } : { problem: `no port ${e.port} on ${e.label}` };
+}
+
+function record(byLabel, now) {
+    for (const e of EXPECT) {
+        const { obj } = subjectOf(e, byLabel);
+        if (!obj) continue;
+        for (const c of e.conds.filter((c) => c.counter)) {
+            const v = obj[c.field];
+            if (v == null) continue;
+            const key = `${e.subject}|${c.field}`;
+            const h = (history[key] = history[key] || { samples: [], changed: started });
+            const last = h.samples[h.samples.length - 1];
+            if (last && last[0] === now) continue; // the same subject and field in another expectation
+            if (last && v !== last[1]) h.changed = now;
+            if (last && v < last[1]) h.samples = []; // the counter restarted
+            h.samples.push([now, v]);
+            while (h.samples.length && h.samples[0][0] < now - SPAN) h.samples.shift();
+        }
+    }
+}
+
+function test(c, obj, subject, now) {
+    const v = obj[c.field];
+    // a rate needs two rounds of its counter: none yet (nettmon just started, the counter restarted) is not known, not wrong
+    if (v == null && (c.field === 'rx_bps' || c.field === 'tx_bps') && obj[c.field.slice(0, 2)] != null) return null;
+    if (v == null) return `${c.field} missing`;
+    if (c.counter) {
+        const h = history[`${subject}|${c.field}`];
+        if (!h) return null;
+        if (c.counter === 'changing') return now - h.changed > c.window ? `${c.field} not changing for ${fmtDuration(now - h.changed)}` : null;
+        const base = h.samples.find(([t]) => t >= now - c.window);
+        const delta = base ? v - base[1] : 0;
+        return delta > 0 ? `${c.field} +${delta} in ${fmtDuration(Math.min(c.window, now - base[0]))}` : null;
+    }
+    let ok;
+    if (['>', '<', '>=', '<='].includes(c.op)) {
+        if (typeof v !== 'number') return `${c.field} is ${fmt(c.field, v)}, not a number`;
+        ok = c.op === '>' ? v > c.value : c.op === '<' ? v < c.value : c.op === '>=' ? v >= c.value : v <= c.value;
+    } else {
+        const same = typeof c.value === 'string' ? String(v) === c.value : v === c.value;
+        ok = c.op === '==' ? same : !same;
+    }
+    return ok ? null : `${c.field} is ${fmt(c.field, v)} (expected ${c.op === '==' ? '' : c.op}${c.raw})`;
+}
+
+const RANK = { ok: 0, degraded: 1, down: 2 };
+const worst = (states) => states.reduce((w, s) => (RANK[s] > RANK[w] ? s : w), 'ok');
+const checkWas = {}; // id -> { state, since }
+
+function evaluate(states) {
+    const now = Date.now() / 1000;
+    const byLabel = Object.fromEntries(states.map((s) => [s.label, s]));
+    record(byLabel, now);
+    const checks = EXPECT.map((e) => {
+        const { obj, problem } = subjectOf(e, byLabel);
+        let state, problems, values;
+        if (!obj) [state, problems] = ['down', [problem]];
+        else {
+            values = {};
+            for (const c of e.conds) {
+                if (obj[c.field] !== undefined) values[c.field] = obj[c.field];
+                if ((c.field === 'rx' || c.field === 'tx') && obj[`${c.field}_bps`] !== undefined) values[`${c.field}_bps`] = obj[`${c.field}_bps`];
+            }
+            const failed = e.conds.map((c) => ({ hard: HARD.has(c.field), text: test(c, obj, e.subject, now) })).filter((f) => f.text);
+            const hard = failed.filter((f) => f.hard);
+            // once it is down, the rest (speed, traffic, ...) follow from that and would only be noise
+            [state, problems] = hard.length ? ['down', hard.map((f) => f.text)] : failed.length ? ['degraded', failed.map((f) => f.text)] : ['ok', []];
+        }
+        const was = checkWas[e.id];
+        const since = was && was.state === state ? was.since : localTime();
+        checkWas[e.id] = { state, since };
+        if (was ? was.state !== state : state !== 'ok') console.log(`${e.id}: ${was ? `${was.state} -> ` : ''}${state}${problems.length ? `: ${problems.join('; ')}` : ''}`);
+        return {
+            id: e.id,
+            group: e.group,
+            name: e.name,
+            subject: e.subject,
+            ok: state === 'ok',
+            state,
+            since,
+            ...(problems.length ? { problem: problems.join('; ') } : {}),
+            ...(values ? { values } : {}),
+        };
+    });
+    const groups = {};
+    for (const c of checks) groups[c.group] = worst([groups[c.group] || 'ok', c.state]);
+    return { timestamp: Math.round(now), state: worst(Object.values(groups)), groups, checks };
+}
+
+// ---------------------------------------------------------------- journal
+
+// What changed on the devices since the last round.
+const last = {};
+function logChanges(s) {
+    const was = last[s.host];
+    last[s.host] = s;
+    if (!was) return console.log(`${s.label} (${s.host}): ${s.reachable ? `reachable${s.voltage != null ? `, ${s.voltage} V` : ''}${s.on_battery ? ', ON BATTERY' : ''}` : `UNREACHABLE: ${s.error}`}`);
+    if (was.reachable !== s.reachable) console.log(`${s.label}: ${s.reachable ? 'reachable again' : `UNREACHABLE: ${s.error}`}`);
+    if (!s.reachable || !was.reachable) return;
+    if (was.uptime != null && s.uptime != null && s.uptime < was.uptime) console.log(`${s.label}: REBOOTED (up ${fmtDuration(s.uptime)})`);
+    if (was.on_battery !== s.on_battery && s.on_battery != null) console.log(`${s.label}: ${s.on_battery ? 'ON BATTERY' : 'on mains'} (${s.voltage} V)`);
+    const before = Object.fromEntries((was.ports || []).map((p) => [p.name, p]));
+    for (const p of s.ports) {
+        const b = before[p.name];
+        if (!b) continue;
+        if (b.link !== p.link) console.log(`${s.label} ${p.name}: link ${b.link} -> ${p.link}`);
+        if (b.poe !== p.poe && p.poe != null) console.log(`${s.label} ${p.name}: PoE ${b.poe} -> ${p.poe}${p.poe_fault ? ' (FAULT)' : ''}`);
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+async function round() {
+    const states = await Promise.all(DEVICES.map(poll));
+    states.forEach(logChanges);
+    return { states, summary: evaluate(states) };
+}
+
+async function main() {
+    if (ONCE) {
+        console.log(JSON.stringify(await round(), null, 2));
+        process.exit(0);
+    }
+    const mqtt = require('mqtt');
+    const client = mqtt.connect(BROKER, {
+        clientId: `nettmon-${os.hostname()}-${process.pid}`,
+        reconnectPeriod: 5000,
+        will: { topic: `${TOPIC}/status`, payload: 'offline', retain: true, qos: 1 },
+    });
+    client.on('connect', () => {
+        client.publish(`${TOPIC}/status`, 'online', { retain: true, qos: 1 });
+        console.log(`nettmon: connected to ${BROKER}, publishing ${TOPIC}/... every ${INTERVAL / 1000}s for ${DEVICES.map((d) => d.label).join(', ')}; ${EXPECT.length} expectations`);
+    });
+    client.on('error', (e) => console.error(`nettmon: mqtt: ${e.message}`));
+    const stop = () => {
+        if (!client.connected) process.exit(0);
+        setTimeout(() => process.exit(0), 3000).unref();
+        client.publish(`${TOPIC}/status`, 'offline', { retain: true, qos: 1 }, () => client.end(false, {}, () => process.exit(0)));
+    };
+    process.on('SIGTERM', stop);
+    process.on('SIGINT', stop);
+
+    // One round at a time: the next starts INTERVAL after this one began, or straight after it
+    // ends if it overran (an unreachable device takes its full timeout).
+    for (;;) {
+        const began = Date.now();
+        const { states, summary } = await round();
+        for (const s of states) {
+            if (client.connected) client.publish(`${TOPIC}/devices/${s.host}`, JSON.stringify(s), { retain: true, qos: 0 });
+        }
+        if (client.connected) client.publish(`${TOPIC}/summary`, JSON.stringify(summary), { retain: true, qos: 0 });
+        await new Promise((r) => setTimeout(r, Math.max(1000, INTERVAL - (Date.now() - began))));
+    }
+}
+
+main().catch((e) => {
+    console.error(`nettmon: ${e.stack || e.message}`);
+    process.exit(1);
+});

@@ -71,6 +71,8 @@ const OID = {
     ifSpeed: '1.3.6.1.2.1.31.1.1.1.15', // ifHighSpeed — negotiated speed, Mbps
     ifIn: '1.3.6.1.2.1.31.1.1.1.6', // ifHCInOctets  — bytes FROM the device into the switch
     ifOut: '1.3.6.1.2.1.31.1.1.1.10', // ifHCOutOctets — bytes the switch sent TO the device
+    ifInErr: '1.3.6.1.2.1.2.2.1.14', // ifInErrors  — frames received in error (bad FCS, alignment, ...)
+    ifOutErr: '1.3.6.1.2.1.2.2.1.20', // ifOutErrors — frames that could not be sent
     ifType: '1.3.6.1.2.1.2.2.1.3', // ifType (6 = ethernetCsmacd covers ether AND sfp)
     ifOper: '1.3.6.1.2.1.2.2.1.8', // ifOperStatus (1=up,2=down)
     ifAdmin: '1.3.6.1.2.1.2.2.1.7', // ifAdminStatus (1=up,2=down)
@@ -174,6 +176,8 @@ function walkOid(session, base) {
 //     power_W,         // watts        | null
 //     rxBytes,         // bytes FROM the attached device (into the switch) | null
 //     txBytes,         // bytes TO the attached device (out of the switch)  | null
+//     rxErrors,        // frames received in error | null
+//     txErrors,        // frames that could not be sent | null
 //   }, ...]
 // }>
 // opts.includeAll = true also returns virtual interfaces (bridge, vlan, loopback).
@@ -182,7 +186,7 @@ async function readStatus(opts) {
     const includeAll = !!(opts && opts.includeAll);
     const session = snmp.createSession(o.host, o.community, { timeout: 5000, version: snmp.Version2c });
     try {
-        const [names, aliases, speeds, types, opers, admins, ins, outs, pStat, pVolt, pCurr, pPow] = await Promise.all([
+        const [names, aliases, speeds, types, opers, admins, ins, outs, inErrs, outErrs, pStat, pVolt, pCurr, pPow] = await Promise.all([
             walkOid(session, OID.ifName),
             walkOid(session, OID.ifAlias),
             walkOid(session, OID.ifSpeed),
@@ -191,6 +195,8 @@ async function readStatus(opts) {
             walkOid(session, OID.ifAdmin),
             walkOid(session, OID.ifIn),
             walkOid(session, OID.ifOut),
+            walkOid(session, OID.ifInErr),
+            walkOid(session, OID.ifOutErr),
             walkOid(session, OID.poeStatus),
             walkOid(session, OID.poeVolt),
             walkOid(session, OID.poeCurr),
@@ -231,6 +237,8 @@ async function readStatus(opts) {
                 power_W: power,
                 rxBytes: ins[idx] != null ? bufferToNumber(ins[idx]) : null,
                 txBytes: outs[idx] != null ? bufferToNumber(outs[idx]) : null,
+                rxErrors: inErrs[idx] != null ? Number(inErrs[idx]) : null,
+                txErrors: outErrs[idx] != null ? Number(outErrs[idx]) : null,
             });
         }
         return { host: o.host, totalPowerW: Math.round(totalPowerW * 10) / 10, ports };

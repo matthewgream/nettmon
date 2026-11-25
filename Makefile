@@ -1,9 +1,9 @@
 
 ##
 
-TARGET=netstatusd
+TARGET=nettmon
 HOSTNAME:=$(shell hostname)
-CFG_SRC:=$(if $(wildcard netstatus.$(HOSTNAME).cfg),netstatus.$(HOSTNAME).cfg,netstatus.cfg)
+CFG_SRC:=$(if $(wildcard nettmon.$(HOSTNAME).cfg),nettmon.$(HOSTNAME).cfg,nettmon.cfg)
 # the command-line tools, run from here (see README); port-status.js and poe-mikrotik.js are also the daemon's readers
 TOOLS=port-status.js poe-mikrotik.js wifi-status.js wifi-mikrotik.js wifi-edimax.js wifi-channel.js wifi-ft.js devices-known.js
 LIB=port-status.js poe-mikrotik.js
@@ -28,9 +28,9 @@ test: $(TARGET) node_modules
 
 ##
 
-INSTALL=netstatus
+INSTALL=nettmon
 DIR_INSTALL=/usr/local/bin
-DIR_LIB=/usr/local/lib/netstatus
+DIR_LIB=/usr/local/lib/nettmon
 DIR_DEFAULT=/etc/default
 DIR_SYSTEMD=/etc/systemd/system
 define install_service_systemd
