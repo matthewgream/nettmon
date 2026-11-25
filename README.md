@@ -25,6 +25,7 @@ One of a small family of MQTT monitor daemons (hostmon, connmon, nasmon, ...) pu
 | `system/network/devices/<host>` | yes | each device's state, every round — see below |
 | `system/network/summary` | yes | each expectation, met or not, and each group's state, every round — see below |
 | `system/network/status` | yes | `online`, or `offline` (the will) once nettmon has gone |
+| `system/network/wifi` | yes | the APs' radios and clients, every 5 min — see below |
 
 A device that does not answer is still published, as `"reachable": false` with the error, so the stream only stops
 if nettmon itself does.
@@ -84,6 +85,27 @@ expectations down. A group is its worst expectation, the whole its worst group:
 Failures describe themselves (`problem`); `since` is when the check entered its state; `values` are the fields its
 conditions read. A counter has a window's grace after nettmon starts before it can be "not changing".
 
+## Wifi
+
+With `wifi.<label>=<host> mikrotik|edimax [rssi]` lines, nettmon also reads the APs themselves (`wifi-status.js`'s
+readers) every `wifi-interval` seconds (default 300), on a loop of its own so a slow AP never holds up the devices:
+
+```json
+{ "timestamp": 1795601000, "total": 20, "bands": { "2.4": 18, "5": 2 },
+  "aps": [ { "label": "hapbelite", "host": "uh-hapbelite", "reachable": true, "board": "...", "version": "7.24.6",
+             "clients": 4, "radios": [ { "name": "wlan-ulrikashus-5ghz", "band": 5, "channel": 36, "clients": 2 }, ... ] },
+           ... ],
+  "clients": [ { "name": "device-google_nest+hub+gen2", "mac": "dc:e5:5b:42:eb:f0", "ap": "hapbelite",
+                 "radio": "wlan-ulrikashus-5ghz", "band": 5, "ssid": "ulrikashus", "signal_dbm": -68,
+                 "tx_mbps": 433.3, "rx_mbps": 390, "uptime": 19013 }, ... ] }
+```
+
+`total` counts each client once, even one seen on two APs. Names come from devices-known.conf. A MikroTik is read over
+its RouterOS API, which needs `ROUTEROS_USER` / `ROUTEROS_PASS` in the environment: the unit reads them from
+`/var/lib/nettmon/credentials` (root only; a read-only user with the `api` and `read` policies is enough). An Edimax
+answers SNMP, its signal in % (`signal_pct`); with `rssi`, dBm over SSH as well, which needs `WIFI_PASS` and takes a
+dozen seconds a time.
+
 ## Alerts
 
 nettmon raises no alerts itself. mqtt-watchdog already turns JSON on MQTT into ntfy and email notifications, with hold
@@ -108,12 +130,13 @@ and the same for `degraded` with a longer hold, `alert.12` on `system/network/de
 
 `nettmon.cfg`, plain `key=value`: the MQTT server and topic, the interval, the SNMP community, `device.<label>=<host>`
 for each device to poll, `battery.<label>=<volts>` for a device fed from mains and a DC UPS at once, `changing-window`
-and the `expect.<group>.<name>` lines. Installed as `/etc/default/nettmon`; a per-host `nettmon.<hostname>.cfg` is used
+the `expect.<group>.<name>` lines, and `wifi.<label>` with `wifi-interval`. Installed as `/etc/default/nettmon`; a per-host `nettmon.<hostname>.cfg` is used
 instead when present, and is not committed. A config error (a bad condition, an unknown device) stops nettmon at start,
 saying which line.
 
 The tools take their credentials from the environment, as before: `ROUTEROS_USER` / `ROUTEROS_PASS` for the
-RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax. nettmon needs none: it reads over SNMP only.
+RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax. nettmon reads over SNMP, and needs the RouterOS
+login only for the wifi clients (above).
 Names for MACs come from `/opt/ostratakenebranna/devices/devices-known.conf` (`DEVICES_KNOWN` overrides it).
 
 ## Install
@@ -121,7 +144,7 @@ Names for MACs come from `/opt/ostratakenebranna/devices/devices-known.conf` (`D
 ```
 make            # syntax check
 make test       # one round of polling and the checks, printed
-make install    # the daemon to /usr/local/lib/nettmon, the config to /etc/default/nettmon, the service
+make install    # the daemon and its readers to /usr/local/lib/nettmon, the config to /etc/default/nettmon, the service
 make status
 ```
 

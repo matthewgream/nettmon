@@ -8,6 +8,7 @@
 //   <topic>/devices/<host>   each device's state and its ports': link, speed, PoE, traffic, errors, supply
 //   <topic>/summary          each expectation (below), met or not, and each group's state: ok, degraded, down
 //   <topic>/status           online, or offline (the will) once nettmon has gone
+//   <topic>/wifi             the APs' radios and clients, every <wifi-interval> s (default 300), if wifi.<label> is set
 //
 // An expectation is what normal looks like for a device or one of its ports, as conditions on the fields
 // published for it (so anything published can be expected):
@@ -34,7 +35,14 @@
 // on any device field (on_battery), with its hold times, reminders and recovery notices. The summary is
 // published every round, so a quiet summary topic means nettmon itself has stopped.
 //
-// Changes (a device's reachability, a reboot, battery, a port's link or PoE, each check's state) go to the journal.
+// The wifi clients come from the APs themselves (wifi-status.js's readers): a MikroTik over its RouterOS API, which
+// needs ROUTEROS_USER / ROUTEROS_PASS in the environment (the unit reads /var/lib/nettmon/credentials), an Edimax over
+// SNMP (its signal in %; with 'rssi', dBm over SSH, which needs WIFI_PASS):
+//
+//   wifi.<label>=<host> mikrotik|edimax [rssi]
+//
+// Changes (a device's reachability, a reboot, battery, a port's link or PoE, each check's state, an AP's
+// reachability) go to the journal.
 //
 //   Usage:
 //     nettmon [<config>]          poll forever (default config /etc/default/nettmon)
@@ -58,6 +66,8 @@ try {
     console.error(`nettmon: ${CFG_FILE}: ${e.message}`);
     process.exit(1);
 }
+// the journal; with --once its lines go to stderr, so stdout is only the JSON
+const log = (...a) => (ONCE ? console.error(...a) : console.log(...a));
 const fail = (msg) => {
     console.error(`nettmon: ${CFG_FILE}: ${msg}`);
     process.exit(1);
@@ -112,6 +122,14 @@ const BATTERY = Object.fromEntries(
         .filter(([k, v]) => k.startsWith('battery.') && !isNaN(Number(v)))
         .map(([k, v]) => [k.slice('battery.'.length), Number(v)])
 );
+const WIFI = Object.entries(cfg)
+    .filter(([k, v]) => k.startsWith('wifi.') && v)
+    .map(([k, v]) => {
+        const [host, kind = 'mikrotik', ...flags] = v.split(/\s+/);
+        if (!['mikrotik', 'edimax'].includes(kind)) fail(`${k}: kind '${kind}' is not mikrotik or edimax`);
+        return { label: k.slice('wifi.'.length), host, kind, rssi: flags.includes('rssi') };
+    });
+const WIFI_INTERVAL = (Number(cfg['wifi-interval']) || 300) * 1000;
 if (!DEVICES.length) fail('no device.<label>=<host> lines');
 const LABELS = new Set(DEVICES.map((d) => d.label));
 
@@ -306,7 +324,7 @@ function evaluate(states) {
         const was = checkWas[e.id];
         const since = was && was.state === state ? was.since : localTime();
         checkWas[e.id] = { state, since };
-        if (was ? was.state !== state : state !== 'ok') console.log(`${e.id}: ${was ? `${was.state} -> ` : ''}${state}${problems.length ? `: ${problems.join('; ')}` : ''}`);
+        if (was ? was.state !== state : state !== 'ok') log(`${e.id}: ${was ? `${was.state} -> ` : ''}${state}${problems.length ? `: ${problems.join('; ')}` : ''}`);
         return {
             id: e.id,
             group: e.group,
@@ -324,6 +342,79 @@ function evaluate(states) {
     return { timestamp: Math.round(now), state: worst(Object.values(groups)), groups, checks };
 }
 
+// ---------------------------------------------------------------- wifi
+
+// wifi-status.js's readers give display strings ("-61dBm", "866.7Mbps", "1d2h3m"); the numbers, for the archive
+const num = (re, scale = 1) => (v) => {
+    const m = re.exec(String(v == null ? '' : v));
+    return m ? Math.round(Number(m[1]) * scale * 1000) / 1000 : null;
+};
+const dbm = num(/^(-?\d+(?:\.\d+)?)\s*dBm/i);
+const pct = num(/^(\d+(?:\.\d+)?)%/);
+function mbps(v) {
+    const m = /([\d.]+)\s*([KMG])bps/i.exec(String(v == null ? '' : v));
+    return m ? Math.round(Number(m[1]) * { K: 0.001, M: 1, G: 1000 }[m[2].toUpperCase()] * 1000) / 1000 : null;
+}
+function seconds(v) {
+    if (v == null || v === '-' || v === '') return null;
+    const t = String(v);
+    let s = 0,
+        any = false;
+    const hms = /(\d+):(\d+):(\d+)/.exec(t);
+    if (hms) [s, any] = [Number(hms[1]) * 3600 + Number(hms[2]) * 60 + Number(hms[3]), true];
+    for (const [, n, u] of t.replace(/\d+:\d+:\d+/, '').matchAll(/(\d+)\s*([wdhms])/g)) [s, any] = [s + Number(n) * { w: 604800, d: 86400, h: 3600, m: 60, s: 1 }[u], true];
+    return any ? s : null;
+}
+const drop = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v != null && v !== '-'));
+
+const wifiWas = {};
+async function wifiRound(readers) {
+    const results = await Promise.all(
+        WIFI.map((ap) =>
+            (ap.kind === 'edimax' ? readers.readEdimax(ap) : readers.readMikrotik(ap)).then(
+                (r) => ({ ap, r }),
+                (e) => ({ ap, error: e.message })
+            )
+        )
+    );
+    const clients = [];
+    const aps = results.map(({ ap, r, error }) => {
+        if (wifiWas[ap.label] !== undefined && wifiWas[ap.label] !== !error) log(`wifi ${ap.label}: ${error ? `UNREACHABLE: ${error}` : 'reachable again'}`);
+        if (wifiWas[ap.label] === undefined && error) log(`wifi ${ap.label} (${ap.host}): UNREACHABLE: ${error}`);
+        wifiWas[ap.label] = !error;
+        if (error) return { label: ap.label, host: ap.host, reachable: false, error };
+        for (const c of r.clients)
+            clients.push(
+                drop({
+                    name: c.name && c.name !== '-' ? c.name : null,
+                    mac: c.mac ? String(c.mac).toLowerCase() : null,
+                    ap: ap.label,
+                    radio: c.radio,
+                    band: c.band,
+                    ...(c.mlo ? { mlo: true, bands: c.bands } : {}),
+                    ssid: c.ssid,
+                    signal_dbm: dbm(c.signal),
+                    signal_pct: pct(c.signal),
+                    tx_mbps: mbps(c.tx),
+                    rx_mbps: mbps(c.rx),
+                    uptime: seconds(c.uptime),
+                })
+            );
+        return {
+            label: ap.label,
+            host: ap.host,
+            reachable: true,
+            ...drop({ board: r.board, version: r.version }),
+            clients: r.clients.length,
+            radios: r.radios.map((x) => drop({ name: x.name, band: x.band, channel: x.channel, freq: x.freq, width: x.width, clients: x.peers != null && x.peers !== '' && !isNaN(Number(x.peers)) ? Number(x.peers) : null, disabled: x.disabled || null })),
+        };
+    });
+    const unique = new Set(clients.map((c) => c.mac)).size;
+    const bands = {};
+    for (const c of clients) if (c.band != null) bands[c.band] = (bands[c.band] || 0) + 1;
+    return { timestamp: Math.round(Date.now() / 1000), total: unique, bands, aps, clients };
+}
+
 // ---------------------------------------------------------------- journal
 
 // What changed on the devices since the last round.
@@ -331,17 +422,17 @@ const last = {};
 function logChanges(s) {
     const was = last[s.host];
     last[s.host] = s;
-    if (!was) return console.log(`${s.label} (${s.host}): ${s.reachable ? `reachable${s.voltage != null ? `, ${s.voltage} V` : ''}${s.on_battery ? ', ON BATTERY' : ''}` : `UNREACHABLE: ${s.error}`}`);
-    if (was.reachable !== s.reachable) console.log(`${s.label}: ${s.reachable ? 'reachable again' : `UNREACHABLE: ${s.error}`}`);
+    if (!was) return log(`${s.label} (${s.host}): ${s.reachable ? `reachable${s.voltage != null ? `, ${s.voltage} V` : ''}${s.on_battery ? ', ON BATTERY' : ''}` : `UNREACHABLE: ${s.error}`}`);
+    if (was.reachable !== s.reachable) log(`${s.label}: ${s.reachable ? 'reachable again' : `UNREACHABLE: ${s.error}`}`);
     if (!s.reachable || !was.reachable) return;
-    if (was.uptime != null && s.uptime != null && s.uptime < was.uptime) console.log(`${s.label}: REBOOTED (up ${fmtDuration(s.uptime)})`);
-    if (was.on_battery !== s.on_battery && s.on_battery != null) console.log(`${s.label}: ${s.on_battery ? 'ON BATTERY' : 'on mains'} (${s.voltage} V)`);
+    if (was.uptime != null && s.uptime != null && s.uptime < was.uptime) log(`${s.label}: REBOOTED (up ${fmtDuration(s.uptime)})`);
+    if (was.on_battery !== s.on_battery && s.on_battery != null) log(`${s.label}: ${s.on_battery ? 'ON BATTERY' : 'on mains'} (${s.voltage} V)`);
     const before = Object.fromEntries((was.ports || []).map((p) => [p.name, p]));
     for (const p of s.ports) {
         const b = before[p.name];
         if (!b) continue;
-        if (b.link !== p.link) console.log(`${s.label} ${p.name}: link ${b.link} -> ${p.link}`);
-        if (b.poe !== p.poe && p.poe != null) console.log(`${s.label} ${p.name}: PoE ${b.poe} -> ${p.poe}${p.poe_fault ? ' (FAULT)' : ''}`);
+        if (b.link !== p.link) log(`${s.label} ${p.name}: link ${b.link} -> ${p.link}`);
+        if (b.poe !== p.poe && p.poe != null) log(`${s.label} ${p.name}: PoE ${b.poe} -> ${p.poe}${p.poe_fault ? ' (FAULT)' : ''}`);
     }
 }
 
@@ -355,7 +446,9 @@ async function round() {
 
 async function main() {
     if (ONCE) {
-        console.log(JSON.stringify(await round(), null, 2));
+        const out = await round();
+        if (WIFI.length) out.wifi = await wifiRound(require('./wifi-status.js'));
+        console.log(JSON.stringify(out, null, 2));
         process.exit(0);
     }
     const mqtt = require('mqtt');
@@ -376,6 +469,23 @@ async function main() {
     };
     process.on('SIGTERM', stop);
     process.on('SIGINT', stop);
+
+    // The wifi on its own loop, so a slow AP never holds up the devices' rounds.
+    if (WIFI.length) {
+        const readers = require('./wifi-status.js');
+        (async () => {
+            for (;;) {
+                const began = Date.now();
+                try {
+                    const w = await wifiRound(readers);
+                    if (client.connected) client.publish(`${TOPIC}/wifi`, JSON.stringify(w), { retain: true, qos: 0 });
+                } catch (e) {
+                    console.error(`nettmon: wifi: ${e.message}`);
+                }
+                await new Promise((r) => setTimeout(r, Math.max(1000, WIFI_INTERVAL - (Date.now() - began))));
+            }
+        })();
+    }
 
     // One round at a time: the next starts INTERVAL after this one began, or straight after it
     // ends if it overran (an unreachable device takes its full timeout).

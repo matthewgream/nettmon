@@ -6,6 +6,8 @@ After=network-online.target mosquitto.service
 
 [Service]
 Type=simple
+# the RouterOS API login for the wifi clients (ROUTEROS_USER, ROUTEROS_PASS), root only; optional
+EnvironmentFile=-/var/lib/nettmon/credentials
 ExecStart=/usr/local/bin/nettmon /etc/default/nettmon
 Restart=on-failure
 RestartSec=30s

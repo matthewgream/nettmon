@@ -6,7 +6,7 @@ HOSTNAME:=$(shell hostname)
 CFG_SRC:=$(if $(wildcard nettmon.$(HOSTNAME).cfg),nettmon.$(HOSTNAME).cfg,nettmon.cfg)
 # the command-line tools, run from here (see README); port-status.js and poe-mikrotik.js are also the daemon's readers
 TOOLS=port-status.js poe-mikrotik.js wifi-status.js wifi-mikrotik.js wifi-edimax.js wifi-channel.js wifi-ft.js devices-known.js
-LIB=port-status.js poe-mikrotik.js
+LIB=port-status.js poe-mikrotik.js wifi-status.js wifi-mikrotik.js wifi-edimax.js devices-known.js
 
 ##
 
