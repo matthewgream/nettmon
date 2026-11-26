@@ -240,6 +240,8 @@ async function readClients(opts = {}) {
         ...opts,
     };
     const session = snmp.createSession(o.host, o.community, { timeout: 5000, version: snmp.Version2c });
+    // a garbled reply is an 'error' event on the session, which unheard ends the process (as poe-mikrotik.js's openSession)
+    session.on('error', (e) => console.error(`snmp ${o.host}: dropped a reply that does not parse: ${e.message}`));
     try {
         const [sys, upTime, sta, fdb, portIf, ifName, radioCfg, ifPhys] = await Promise.all([
             walkOid(session, OID.sysDescr),

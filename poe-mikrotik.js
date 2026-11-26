@@ -134,6 +134,15 @@ function bufferToNumber(buf) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// An SNMP session that survives a garbled reply. net-snmp reports a reply it cannot parse (a value of the wrong
+// type, a truncated packet) as an 'error' event on the session, and an 'error' event with no listener ends the
+// process; with this one the reply is dropped and logged, and the read it answered times out as if it were lost.
+function openSession(host, community) {
+    const session = snmp.createSession(host, community, { timeout: 5000, version: snmp.Version2c });
+    session.on('error', (e) => console.error(`snmp ${host}: dropped a reply that does not parse: ${e.message}`));
+    return session;
+}
+
 // Walk a single-index SNMP column (the index is the trailing ifIndex) and return
 // a { ifIndex: value } map. Used to discover the interface set dynamically.
 function walkOid(session, base) {
@@ -184,7 +193,7 @@ function walkOid(session, base) {
 async function readStatus(opts) {
     const o = resolveOpts(opts);
     const includeAll = !!(opts && opts.includeAll);
-    const session = snmp.createSession(o.host, o.community, { timeout: 5000, version: snmp.Version2c });
+    const session = openSession(o.host, o.community);
     try {
         const [names, aliases, speeds, types, opers, admins, ins, outs, inErrs, outErrs, pStat, pVolt, pCurr, pPow] = await Promise.all([
             walkOid(session, OID.ifName),
@@ -515,6 +524,7 @@ async function setupUser(newUser, newPass, opts = {}) {
 
 module.exports = {
     readStatus,
+    openSession,
     walkOid,
     readPoeSample,
     watch,
@@ -657,7 +667,7 @@ function watchElapsed(ms) {
 // A session per sample (as readStatus does) rather than one long-lived one, so a network
 // blip costs a single sample instead of ending the run.
 async function readPoeSample(o) {
-    const session = snmp.createSession(o.host, o.community, { timeout: 5000, version: snmp.Version2c });
+    const session = openSession(o.host, o.community);
     try {
         const [stat, curr, pow] = await Promise.all([walkOid(session, OID.poeStatus), walkOid(session, OID.poeCurr), walkOid(session, OID.poePower)]);
         const out = {};

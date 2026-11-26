@@ -81,7 +81,7 @@ function snmpGet(session, oids) {
 }
 
 async function readSystem(host) {
-    const session = snmp.createSession(host, process.env.POE_COMMUNITY || 'public', { timeout: 5000, version: snmp.Version2c });
+    const session = poe.openSession(host, process.env.POE_COMMUNITY || 'public');
     try {
         const keys = Object.keys(SYS);
         const [values, g] = await Promise.all([snmpGet(session, Object.values(SYS)), poe.walkOid(session, GAUGES)]);
