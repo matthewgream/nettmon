@@ -69,52 +69,67 @@ const { loadKnownDevices, nameFor, macLabel } = require('./devices-known.js');
 const SSH_LEGACY = ['-o', 'KexAlgorithms=+diffie-hellman-group1-sha1', '-o', 'HostKeyAlgorithms=+ssh-rsa', '-o', 'Ciphers=+aes128-cbc'];
 const CLI_COMMANDS = ['show status wlan 5g clients', 'show status wlan 2.4g clients'];
 
-function readRssiOverSsh(host, user, pass, timeoutMs = 60000) {
+// One interactive CLI session: log in, send each step's command, wait its `wait` ms, exit.
+// Resolves with everything the session printed ('' if it could not start).
+let askpassSeq = 0;
+function cliSession(host, user, pass, steps, timeoutMs = 60000) {
     return new Promise((resolve) => {
         const ssh = ['ssh', '-tt', ...SSH_LEGACY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=10', `${user}@${host}`];
         // The password reaches ssh through SSH_ASKPASS, so it is never an argv word (argv is
-        // world-readable via /proc) nor written to a file.
-        const askpass = `${__dirname}/.askpass-edimax.sh`;
+        // world-readable via /proc) nor written to a file: the helper only echoes a variable.
+        const askpass = `${__dirname}/.askpass-edimax-${process.pid}-${askpassSeq++}.sh`;
         try {
             require('fs').writeFileSync(askpass, '#!/bin/sh\necho "$EDIMAX_PASS"\n', { mode: 0o700 });
         } catch {
-            return resolve({});
+            return resolve('');
         }
         const child = spawn('script', ['-qc', ssh.join(' '), '/dev/null'], {
             env: { ...process.env, EDIMAX_PASS: pass, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: 'force' },
         });
         let out = '';
-        const done = (result) => {
+        const done = () => {
             try {
                 require('fs').unlinkSync(askpass);
             } catch {
                 /* already gone */
             }
-            resolve(result);
+            resolve(out);
         };
         const timer = setTimeout(() => {
             child.kill('SIGKILL');
-            done(parseRssi(out));
+            done();
         }, timeoutMs);
         child.stdout.on('data', (d) => (out += d.toString()));
         child.stderr.on('data', (d) => (out += d.toString()));
         child.on('close', () => {
             clearTimeout(timer);
-            done(parseRssi(out));
+            done();
         });
         child.on('error', () => {
             clearTimeout(timer);
-            done({});
+            done();
         });
         // Give the login time to complete before the first command, and each command time to
         // print: the CLI has no machine-readable prompt to synchronise on.
         let delay = 3000;
-        for (const cmd of CLI_COMMANDS) {
+        for (const { cmd, wait } of steps) {
             setTimeout(() => child.stdin.write(cmd + '\n'), delay);
-            delay += 3000;
+            delay += wait;
         }
         setTimeout(() => child.stdin.write('exit\n'), delay);
     });
+}
+
+async function readRssiOverSsh(host, user, pass, timeoutMs = 60000) {
+    return parseRssi(
+        await cliSession(
+            host,
+            user,
+            pass,
+            CLI_COMMANDS.map((cmd) => ({ cmd, wait: 3000 })),
+            timeoutMs
+        )
+    );
 }
 
 // The CLI prints one label/value pair per line, clients separated by a repeating 'Interface'
@@ -316,6 +331,107 @@ async function readClients(opts = {}) {
     }
 }
 
+// ---------------------------------------------------------------- MAC blocking
+// The Edimax has one MAC filter list for the whole AP (Wireless → MAC Filter in the web UI,
+// `wlan maclist` in the CLI), plus a mode, "Wireless Access Control": off, Whitelist or
+// Blacklist. Only in Blacklist mode does a listed MAC mean "refuse it". In Whitelist mode the
+// same list means "only these may join", so adding a MAC would let it in, and deleting one
+// would lock it out. So adding and deleting both refuse to run unless the mode is Blacklist.
+// The mode itself is left to the web UI.
+//
+// Reading uses the web UI's own JSON endpoint: one HTTP request (digest auth), against ~10s
+// for a CLI session. Writing uses the CLI (`wlan maclist add|delete address <mac>`), which
+// applies the change at once. Every change makes the AP "Apply change, Please wait for 17
+// seconds", and that restarts its radios, so EVERY client on the Edimax reconnects, not just
+// the blocked one. The blocked client is then refused when it tries to rejoin.
+//
+// Not yet verified on this firmware: that the list is enforced on both bands. The web UI
+// reads and writes it as the 2.4GHz radio's (radio_idx=1), and the 5GHz query returns no list.
+
+const MACFILTER_INFO = 'cgi-bin/wlan.cgi?info=3&radio_idx=1'; // wlan_info.WEB_WLAN_MAC_FILTER, r_idx.R_24G
+const APPLY_WAIT_MS = 22000; // the AP announces 17s; leave the session open until it is done
+
+function credentials(opts) {
+    const o = { host: process.env.WIFI_HOST || '192.168.0.111', user: process.env.WIFI_USER || 'admin', pass: process.env.WIFI_PASS || process.env.EDIMAX_PASS || '', ...opts };
+    if (!o.pass) throw new Error('needs the admin password in WIFI_PASS');
+    return o;
+}
+
+// curl does the digest auth. It reads its options from stdin (-K -), so the password is never
+// an argv word.
+function httpGet(host, user, pass, path, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+        const child = spawn('curl', ['-sS', '-f', '-m', String(Math.ceil(timeoutMs / 1000)), '--digest', '-K', '-', `http://${host}/${path}`]);
+        let out = '',
+            err = '';
+        child.stdout.on('data', (d) => (out += d.toString()));
+        child.stderr.on('data', (d) => (err += d.toString()));
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`web UI: ${err.trim() || `curl exit ${code}`}`))));
+        const q = (s) => s.replace(/[\\"]/g, (c) => '\\' + c);
+        child.stdin.end(`user = "${q(user)}:${q(pass)}"\n`);
+    });
+}
+
+async function readBlocks(opts = {}) {
+    const o = credentials(opts);
+    const body = await httpGet(o.host, o.user, o.pass, MACFILTER_INFO);
+    let j;
+    try {
+        j = JSON.parse(body).WLANINFO;
+    } catch {
+        throw new Error('web UI: unexpected MAC filter reply');
+    }
+    const info = (j.wlanMacFilterINFO || [])[0] || {};
+    return {
+        enabled: info.wlan_acl_enable === '1',
+        // The web UI maps wlan_acl_type 0 to its Whitelist option and 1 to Blacklist.
+        mode: info.wlan_acl_type === '1' ? 'blacklist' : 'whitelist',
+        max: Number(info.wlan_mac_filter_max_num) || null,
+        entries: (j.wlanMacFilterlistINFO || []).map((e) => ({
+            idx: Number(e.idx),
+            mac: String(e.mac_addr || '').toLowerCase(),
+            disabled: e.enable !== '1',
+            // The CLI cannot set a description; it stores this placeholder.
+            comment: e.description && e.description !== 'filter_comment' ? e.description : null,
+        })),
+    };
+}
+
+function assertBlacklist(state) {
+    if (!state.enabled) throw new Error('its Wireless Access Control is off, so a listed MAC would be ignored; set it to Blacklist in the web UI first');
+    if (state.mode !== 'blacklist') throw new Error('its Wireless Access Control is a Whitelist, where adding a MAC allows it and deleting one locks it out; refusing');
+}
+
+async function changeBlock(opts, mac, wantListed) {
+    const o = credentials(opts);
+    const before = await readBlocks(o);
+    assertBlacklist(before);
+    if (before.entries.some((e) => e.mac === mac) === wantListed) return { changed: false };
+    // An add applies at once. A delete first asks "Save settings. Continue (Y/N)" and does
+    // nothing unless it gets a Y.
+    const steps = wantListed
+        ? [{ cmd: `wlan maclist add ${mac}`, wait: APPLY_WAIT_MS }]
+        : [
+              { cmd: `wlan maclist delete address ${mac}`, wait: 3000 },
+              { cmd: 'Y', wait: APPLY_WAIT_MS },
+          ];
+    const out = await cliSession(o.host, o.user, o.pass, steps, APPLY_WAIT_MS + 30000);
+    const after = await readBlocks(o);
+    if (after.entries.some((e) => e.mac === mac) !== wantListed) {
+        const said = out
+            .split(/\r?\n/)
+            .filter((l) => l.trim() && !/^\$?exit|Exit this session|closed\.|Warning:/.test(l))
+            .slice(-2)
+            .join(' / ');
+        throw new Error(`the change did not take${said ? ` (the CLI said: ${said.trim()})` : ''}`);
+    }
+    return { changed: true, restarted: true };
+}
+
+const addBlock = (opts, mac) => changeBlock(opts, mac, true);
+const delBlock = (opts, mac) => changeBlock(opts, mac, false);
+
 function printHeader({ host, sysDescr, uptime, clients, radios }) {
     console.log(`WiFi clients @ ${host}   (${[sysDescr || 'Edimax', uptime ? `up ${uptime}` : null].filter(Boolean).join(' · ')})`);
     const macw = Math.max(...(radios || []).map((r) => (r.mac || '').length), 4);
@@ -401,4 +517,4 @@ if (require.main === module)
         process.exit(1);
     });
 
-module.exports = { readClients, fmtUptime, indexToMac };
+module.exports = { readClients, readBlocks, addBlock, delBlock, fmtUptime, indexToMac };

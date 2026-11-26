@@ -15,16 +15,29 @@
 // notice across two screens of output.
 //
 //   Usage:
-//     ./wifi-status.js            radios and clients across all configured APs
-//     ./wifi-status.js json       the same data as JSON, for piping
+//     ./wifi-status.js                          radios and clients across all configured APs
+//     ./wifi-status.js json                     the same data as JSON, for piping
+//     ./wifi-status.js blocks [<ap>] [json]     the MAC block lists, on one AP or all of them
+//     ./wifi-status.js block-add <ap|all> <mac> [comment...]
+//     ./wifi-status.js block-del <ap|all> <mac>
 //     ./wifi-status.js help
+//
+//   <ap> is a label (hapbelite, omnitik, rb911g, edimax) or a host. Every AP broadcasts the same
+//   SSID, so a client blocked on one AP just joins another: `all` is usually the one you want.
 //
 //   Live view:  watch -n5 ./wifi-status.js
 //
 //   Environment:
 //     ROUTEROS_USER / ROUTEROS_PASS   RouterOS API credentials (required)
-//     WIFI_USER / WIFI_PASS           Edimax CLI credentials (only for its dBm reading)
+//     WIFI_USER / WIFI_PASS           Edimax admin credentials (its dBm reading, and its blocks)
 //     DEVICES_KNOWN                   devices-known.conf
+//
+// Blocking: on the MikroTiks a block is an access-list entry placed at the top of the list.
+// On the wave2 hAP that is action=reject; on the legacy OmniTik and RB911G it is
+// authentication=no. A block on a MikroTik also disconnects the client if it is connected.
+// On the Edimax a block is an entry in its MAC filter, which must already be in Blacklist mode.
+// Each Edimax change takes ~25s and restarts its radios, so all of its clients reconnect.
+// See the MAC blocking sections in wifi-mikrotik.js and wifi-edimax.js.
 //
 // Each AP is read concurrently — they are separate connections, so nothing races. Within a
 // single RouterOS box the reads stay sequential, for the reason wifi-mikrotik.js documents.
@@ -114,12 +127,17 @@ async function readMikrotik(dev) {
             const mac = mikrotik.pick(c, 'mac-address');
             const iface = mikrotik.pick(c, 'interface');
             const radio = byIface[iface];
+            // A Wi-Fi 7 client using MLO is registered on the MLD interface, which has no radio
+            // of its own, so its bands come from the registration's band field, e.g.
+            // "5ghz-be,2ghz-be". The same field covers any other interface not found in byIface.
+            const regBands = [...String(mikrotik.pick(c, 'band') || '').matchAll(/(\d+(?:\.\d+)?)ghz/g)].map((m) => (m[1] === '2' ? 2.4 : Number(m[1])));
             return {
                 device: dev.label,
                 name: nameFor(mac, r.known),
                 mac,
                 radio: iface,
-                band: radio ? bandOf(radio.freq) : null,
+                band: radio ? bandOf(radio.freq) : regBands.length === 1 ? regBands[0] : null,
+                ...(regBands.length > 1 ? { mlo: true, bands: regBands } : {}),
                 // The legacy registration table has no ssid field, so fall back to the one the
                 // radio itself advertises rather than printing '-' for every legacy-stack client.
                 ssid: (mikrotik.pick(c, 'ssid') ?? '') || (radio ? radio.ssid : null) || null,
@@ -238,7 +256,7 @@ function report(results) {
     const sorted = [...clients].sort((a, b) => (a.name === b.name ? String(a.device).localeCompare(b.device) : String(a.name).localeCompare(String(b.name))));
     table(
         ['Device', 'Name', 'MAC', 'Radio', 'Band', 'SSID', 'Signal', 'TX-Rate', 'RX-Rate', 'Uptime'],
-        sorted.map((c) => [c.device, c.name, c.mac, c.radio, c.band ? `${c.band}G` : null, c.ssid, c.signal, c.tx, c.rx, c.uptime])
+        sorted.map((c) => [c.device, c.name, c.mac, c.radio, c.mlo ? `${c.bands.join('+')}G (MLO)` : c.band ? `${c.band}G` : null, c.ssid, c.signal, c.tx, c.rx, c.uptime])
     );
 
     // The same MAC on two APs at once means the client is mid-flap, not that it is connected
@@ -256,23 +274,164 @@ function report(results) {
     }
 }
 
+// ---------------------------------------------------------------- MAC blocking
+
+// Accepts aa:bb:cc:dd:ee:ff, aa-bb-..., aabb.ccdd.eeff or aabbccddeeff, in either case.
+function normMac(s) {
+    const str = String(s || '');
+    const hex = str.replace(/[:.\-\s]/g, '');
+    return /^[0-9a-fA-F]{12}$/.test(hex) ? hex.toLowerCase().match(/../g).join(':') : null;
+}
+
+const macName = (mac, known) => {
+    const n = nameFor(mac, known);
+    return n && n !== '-' ? `${n} (${mac})` : mac;
+};
+
+function pickDevices(arg, allowAll) {
+    if (allowAll && (!arg || arg === 'all')) return DEVICES;
+    const a = String(arg || '').toLowerCase();
+    const d = DEVICES.find((x) => x.label.toLowerCase() === a || x.host.toLowerCase() === a);
+    if (!d) throw new Error(`unknown AP '${arg || ''}': use one of ${DEVICES.map((x) => x.label).join(', ')}${allowAll ? ', or all' : ''}`);
+    return [d];
+}
+
+async function readBlocksOf(dev) {
+    if (dev.kind === 'edimax') {
+        const r = await withTimeout(edimax.readBlocks({ host: dev.host }), 30000, dev.label);
+        const blocking = r.enabled && r.mode === 'blacklist';
+        return {
+            ...dev,
+            list: `MAC filter: ${r.enabled ? r.mode : 'off'}`,
+            count: `${r.entries.length}/${r.max}`,
+            entries: r.entries.map((e) => ({ mac: e.mac, rule: blocking ? 'block' : r.enabled ? 'allow' : 'block (filter off)', block: blocking, interface: null, disabled: e.disabled, comment: e.comment })),
+        };
+    }
+    const r = await withTimeout(mikrotik.readBlocks({ host: dev.host }), 30000, dev.label);
+    return { ...dev, list: `${r.stack}/access-list`, count: String(r.entries.length), entries: r.entries };
+}
+
+async function cmdBlocks(apArg, asJson) {
+    const devs = pickDevices(apArg, true);
+    const known = loadKnownDevices();
+    const settled = await Promise.allSettled(devs.map(readBlocksOf));
+    const results = settled.map((s, i) => (s.status === 'fulfilled' ? s.value : { ...devs[i], error: s.reason.message, entries: [] }));
+    if (asJson) {
+        console.log(JSON.stringify(results, null, 2));
+        return results;
+    }
+    const ok = results.filter((r) => !r.error);
+    const blocks = ok.flatMap((r) => r.entries.filter((e) => e.block));
+    console.log(`MAC blocks  ·  ${ok.length}/${results.length} devices  ·  ${blocks.length} block${blocks.length === 1 ? '' : 's'}\n`);
+    console.log('Devices');
+    table(
+        ['Device', 'Host', 'List', 'Entries'],
+        results.map((r) => (r.error ? [r.label, r.host, `UNREACHABLE — ${r.error}`, ''] : [r.label, r.host, r.list, r.count]))
+    );
+    const rows = ok.flatMap((r) =>
+        r.entries.map((e) => [
+            r.label,
+            e.mac ? (e.mask ? `${e.mac}/${e.mask}` : e.mac) : '(any)',
+            e.mac ? nameFor(e.mac, known) : null,
+            e.rule + (e.disabled ? ' (disabled)' : ''),
+            [e.interface, e.ssid && `ssid~${e.ssid}`, e.signal && `signal ${e.signal}`, e.time && `time ${e.time}`].filter(Boolean).join(' ') || null,
+            e.comment,
+        ])
+    );
+    console.log('\nEntries');
+    if (!rows.length) console.log('  (none on any device)');
+    else table(['Device', 'MAC', 'Name', 'Rule', 'Applies to', 'Comment'], rows);
+
+    // The point of a block is that the client cannot get on, and every AP carries the same
+    // SSID: a MAC blocked on some APs but not the rest can still join those.
+    if (devs.length > 1 && ok.length === results.length) {
+        const where = {};
+        for (const r of ok) for (const e of r.entries) if (e.block && !e.disabled && e.mac && !e.mask) (where[e.mac] = where[e.mac] || new Set()).add(r.label);
+        const gaps = Object.entries(where).filter(([, s]) => s.size < ok.length);
+        if (gaps.length) console.log('');
+        for (const [mac, s] of gaps)
+            console.log(
+                `  note: ${macName(mac, known)} is blocked on ${[...s].join(', ')} but not on ${ok
+                    .map((r) => r.label)
+                    .filter((l) => !s.has(l))
+                    .join(', ')}, so it can still join there`
+            );
+    }
+    return results;
+}
+
+async function cmdBlockChange(add, apArg, macArg, commentWords) {
+    if (!apArg) throw new Error(`which AP? block-${add ? 'add' : 'del'} <ap|all> <mac>`);
+    const devs = pickDevices(apArg, true);
+    const mac = normMac(macArg);
+    if (!mac) throw new Error(`'${macArg || ''}' is not a MAC address`);
+    const known = loadKnownDevices();
+    const today = new Date().toISOString().slice(0, 10);
+    const comment = `blocked ${today}${commentWords.length ? `: ${commentWords.join(' ')}` : ''}`;
+    console.log(`${add ? 'Blocking' : 'Unblocking'} ${macName(mac, known)} on ${devs.map((d) => d.label).join(', ')}${devs.some((d) => d.kind === 'edimax') ? '  (a change on the Edimax takes ~25s, and restarts its radios)' : ''}\n`);
+    const settled = await Promise.allSettled(
+        devs.map((d) => {
+            const p = d.kind === 'edimax' ? (add ? edimax.addBlock({ host: d.host }, mac) : edimax.delBlock({ host: d.host }, mac)) : add ? mikrotik.addBlock({ host: d.host }, mac, comment) : mikrotik.delBlock({ host: d.host }, mac);
+            return withTimeout(p, d.kind === 'edimax' ? 90000 : 30000, d.label);
+        })
+    );
+    const w = Math.max(...devs.map((d) => d.label.length));
+    let failed = 0;
+    settled.forEach((s, i) => {
+        const d = devs[i];
+        let msg;
+        if (s.status === 'rejected') {
+            failed++;
+            msg = `FAILED — ${s.reason.message}`;
+        } else if (!s.value.changed) msg = add ? 'already blocked' : 'was not blocked';
+        else if (add) msg = `blocked${s.value.kicked ? `, and disconnected (${s.value.kicked} session${s.value.kicked === 1 ? '' : 's'})` : ''}${s.value.restarted ? ' (its radios restarted to apply it, so its clients reconnected)' : ''}`;
+        else msg = `unblocked${s.value.removed > 1 ? ` (${s.value.removed} entries)` : ''}${s.value.restarted ? ' (its radios restarted to apply it, so its clients reconnected)' : ''}`;
+        console.log(`  ${d.label.padEnd(w)}  ${msg}`);
+    });
+    if (failed) process.exitCode = 1;
+}
+
 async function main() {
     const args = process.argv.slice(2);
     if (args.includes('help') || args.includes('-h') || args.includes('--help')) {
+        // The leading comment block is the help.
+        const lines = require('fs').readFileSync(__filename, 'utf8').split('\n').slice(1);
         console.log(
-            require('fs')
-                .readFileSync(__filename, 'utf8')
-                .split('\n')
-                .slice(1, 32)
+            lines
+                .slice(
+                    0,
+                    lines.findIndex((l) => !l.startsWith('//'))
+                )
                 .join('\n')
                 .replace(/^\/\/ ?/gm, '')
         );
         return;
     }
-    if (!process.env.ROUTEROS_PASS && DEVICES.some((d) => d.kind === 'mikrotik')) {
-        console.error('Error: ROUTEROS_PASS not set (needed for the MikroTik APs).');
-        process.exit(1);
+    // Flags (the --rssi in the wstat alias) are not positional.
+    const pos = args.filter((a) => !a.startsWith('-'));
+    const needsRouterOS = (devs) => devs.some((d) => d.kind === 'mikrotik');
+    const requireRouterOS = () => {
+        if (!process.env.ROUTEROS_PASS) {
+            console.error('Error: ROUTEROS_PASS not set (needed for the MikroTik APs).');
+            process.exit(1);
+        }
+    };
+
+    if (pos[0] === 'blocks') {
+        const rest = pos.slice(1).filter((a) => a !== 'json');
+        if (needsRouterOS(pickDevices(rest[0], true))) requireRouterOS();
+        const results = await cmdBlocks(rest[0], pos.includes('json'));
+        if (results.some((r) => r.error)) process.exitCode = 1;
+        return;
     }
+    if (pos[0] === 'block-add' || pos[0] === 'block-del') {
+        if (needsRouterOS(pickDevices(pos[1], true))) requireRouterOS();
+        await cmdBlockChange(pos[0] === 'block-add', pos[1], pos[2], pos.slice(3));
+        return;
+    }
+    if (pos[0] && pos[0] !== 'json') throw new Error(`unknown command '${pos[0]}' (try help)`);
+
+    if (needsRouterOS(DEVICES)) requireRouterOS();
     loadKnownDevices(); // fail early and once if devices-known.conf is unreadable
 
     const settled = await Promise.allSettled(DEVICES.map((d) => (d.kind === 'edimax' ? readEdimax(d) : readMikrotik(d))));

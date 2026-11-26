@@ -47,6 +47,7 @@ const DEVICES = [
     // { host: 'mh-gpen21', label: 'gpen21' },
     { host: 'st-rb911g-2hpnd', label: 'rb911g' },
     { host: 'st-rbomnitikpg-5hacd', label: 'omnitik' },
+    { host: 'wh-sxtsq2', label: 'sxtsq2' },
     { host: 'wh-rb750r2', label: 'rb750r2' }, // the washhouse hEX lite, what poe-bastu.sh read
 ];
 

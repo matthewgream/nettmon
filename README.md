@@ -9,7 +9,7 @@ it shares its code with.
 | **nettmon** | polls each configured device over SNMP every 30 s; publishes its state and its ports' (link, speed, PoE, traffic, errors, supply), and checks the expectations |
 | `port-status.js` | every switch and router port in one table: link, speed, PoE, traffic, RouterOS and RouterBOOT versions, supply voltage |
 | `poe-mikrotik.js` | one MikroTik's ports and PoE in detail; turns PoE on, off or power-cycles it, enables and disables ports |
-| `wifi-status.js` | every AP's radios and clients in one view, with signal and rates (`--rssi` for the Edimax's signal over SSH) |
+| `wifi-status.js` | every AP's radios and clients in one view, with signal and rates (`--rssi` for the Edimax's signal over SSH); and MAC blocking across the APs: `blocks [<ap>]`, `block-add <ap\|all> <mac> [comment]`, `block-del <ap\|all> <mac>` |
 | `wifi-mikrotik.js`, `wifi-edimax.js` | the per-vendor readers `wifi-status.js` uses, runnable on their own |
 | `wifi-channel.js` | the channel plan: shows it against what the radios are on, applies it, reverts the last apply |
 | `wifi-ft.js` | turns 802.11r (fast transition) on or off across the MikroTik APs; `off` restores what `on` changed |

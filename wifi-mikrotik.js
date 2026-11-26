@@ -348,6 +348,108 @@ async function readClients(opts = {}) {
     }
 }
 
+// --- MAC blocking -------------------------------------------------------------
+// A block is an access-list entry, which both stacks have but spell differently:
+//   wave2   /interface/wifi/access-list      action=reject
+//   legacy  /interface/wireless/access-list  authentication=no forwarding=no
+// Both lists are first-match and accept anything unmatched, so a block is placed at the top,
+// ahead of any accept entry for the same MAC. An entry with no interface applies to every
+// interface on the box, which is what a block wants: a client refused on one SSID or band
+// would otherwise just join another.
+//
+// The access list only judges new associations, so adding a block also removes the client's
+// current registration; it then tries to reconnect, and is refused.
+
+// Which stack holds this box's radios. Both paths can exist at once (ROS 7 keeps the legacy
+// driver for non-wave2 radios, and then /interface/wifi answers with zero rows), so the stack
+// is the one that actually has interfaces, as in fetchClients.
+const ACL_STACKS = [
+    { base: '/interface/wifi', isBlock: (e) => e.action === 'reject', addWords: ['=action=reject'] },
+    { base: '/interface/wifiwave2', isBlock: (e) => e.action === 'reject', addWords: ['=action=reject'] },
+    { base: '/interface/wireless', isBlock: (e) => /^(false|no)$/.test(e.authentication || ''), addWords: ['=authentication=no', '=forwarding=no'] },
+];
+
+async function withRouterOS(opts, fn) {
+    const o = { port: parseInt(process.env.ROUTEROS_API_PORT || '8728', 10), user: process.env.ROUTEROS_USER || 'admin', pass: process.env.ROUTEROS_PASS || '', ...opts };
+    if (!o.pass) throw new Error('no API password (set ROUTEROS_PASS)');
+    const api = new RouterOS(o.host, o.port, o.user, o.pass);
+    await api.connect();
+    try {
+        await api.login();
+        return await fn(api);
+    } finally {
+        api.close();
+    }
+}
+
+const rows = async (api, ...words) => (await api.talk(words)).filter((s) => s[0] === '!re').map(sentenceToObj);
+
+async function aclStack(api) {
+    for (const st of ACL_STACKS) {
+        try {
+            if ((await rows(api, `${st.base}/print`)).length) return st;
+        } catch {
+            /* no such stack on this box */
+        }
+    }
+    throw new Error('no wifi interfaces found');
+}
+
+// Every access-list entry, not just the blocks: an accept entry ahead of a block would defeat
+// it, so the listing shows the whole list in order. Only the identifying fields are kept;
+// wave2 entries can carry a per-client passphrase, which has no business on a screen.
+function aclEntry(st, e) {
+    const block = st.isBlock(e);
+    return {
+        id: e['.id'],
+        mac: (e['mac-address'] || '').toLowerCase() || null,
+        mask: e['mac-address-mask'] || null,
+        interface: e.interface && e.interface !== 'any' && e.interface !== 'all' ? e.interface : null,
+        ssid: e['ssid-regexp'] || null,
+        signal: e['signal-range'] && e['signal-range'] !== '-120..120' ? e['signal-range'] : null, // -120..120 is the legacy default: any signal
+        time: e.time || null,
+        block,
+        rule: block ? 'block' : e.action || 'accept',
+        disabled: e.disabled === 'true',
+        comment: e.comment || null,
+    };
+}
+
+async function readBlocks(opts) {
+    return withRouterOS(opts, async (api) => {
+        const st = await aclStack(api);
+        return { stack: st.base, entries: (await rows(api, `${st.base}/access-list/print`)).map((e) => aclEntry(st, e)) };
+    });
+}
+
+async function addBlock(opts, mac, comment) {
+    return withRouterOS(opts, async (api) => {
+        const st = await aclStack(api);
+        const list = await rows(api, `${st.base}/access-list/print`);
+        const MAC = mac.toUpperCase();
+        if (list.some((e) => (e['mac-address'] || '').toUpperCase() === MAC && st.isBlock(e) && e.disabled !== 'true')) return { stack: st.base, changed: false, kicked: 0 };
+        const words = [`${st.base}/access-list/add`, `=mac-address=${MAC}`, ...st.addWords];
+        if (comment) words.push(`=comment=${comment}`);
+        if (list.length) words.push(`=place-before=${list[0]['.id']}`);
+        await api.talk(words);
+        // Off the air now rather than at its next reconnect.
+        const regs = (await rows(api, `${st.base}/registration-table/print`)).filter((r) => (r['mac-address'] || '').toUpperCase() === MAC);
+        for (const r of regs) await api.talk([`${st.base}/registration-table/remove`, `=.id=${r['.id']}`]);
+        return { stack: st.base, changed: true, kicked: regs.length };
+    });
+}
+
+// Removes only the block entries for the MAC; an accept entry for it is left alone.
+async function delBlock(opts, mac) {
+    return withRouterOS(opts, async (api) => {
+        const st = await aclStack(api);
+        const MAC = mac.toUpperCase();
+        const ids = (await rows(api, `${st.base}/access-list/print`)).filter((e) => (e['mac-address'] || '').toUpperCase() === MAC && st.isBlock(e)).map((e) => e['.id']);
+        if (ids.length) await api.talk([`${st.base}/access-list/remove`, `=.id=${ids.join(',')}`]);
+        return { stack: st.base, changed: ids.length > 0, removed: ids.length };
+    });
+}
+
 async function main() {
     const args = process.argv.slice(2);
     if (args.includes('help') || args.includes('-h') || args.includes('--help')) {
@@ -396,4 +498,4 @@ if (require.main === module)
         process.exit(1);
     });
 
-module.exports = { readClients, parseChannel, fetchClients, fetchRadios, fetchSystem, sentenceToObj, pick, fmtSignal, fmtRate, fmtBytes, splitPair };
+module.exports = { readClients, readBlocks, addBlock, delBlock, parseChannel, fetchClients, fetchRadios, fetchSystem, sentenceToObj, pick, fmtSignal, fmtRate, fmtBytes, splitPair };
