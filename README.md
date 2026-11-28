@@ -110,7 +110,7 @@ dozen seconds a time.
 
 nettmon raises no alerts itself. mqtt-watchdog already turns JSON on MQTT into ntfy and email notifications, with hold
 times, reminders and recovery notices, so it alerts on the checks (an array alert, one entity per check) and on any
-device field. On the workshop (`mqtt-watchdog-house.cfg`):
+device field. On the workshop (`mqtt-watchdog.workshop.cfg`):
 
 ```
 alert.13.name=Network down
