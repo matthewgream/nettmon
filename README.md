@@ -96,14 +96,19 @@ readers) every `wifi-interval` seconds (default 300), on a loop of its own so a 
 ```json
 { "timestamp": 1795601000, "total": 20, "bands": { "2.4": 18, "5": 2 },
   "aps": [ { "label": "hapbelite", "host": "uh-hapbelite", "reachable": true, "board": "...", "version": "7.24.6",
-             "clients": 4, "radios": [ { "name": "wlan-ulrikashus-5ghz", "band": 5, "channel": 36, "clients": 2 }, ... ] },
+             "uptime": 1345727, "clients": 4, "rx_bps": 2141, "tx_bps": 17289,
+             "radios": [ { "name": "wlan-ulrikashus-5ghz", "band": 5, "channel": 36, "clients": 2, "rx_bps": 0, "tx_bps": 0 }, ... ] },
            ... ],
   "clients": [ { "name": "device-google_nest+hub+gen2", "mac": "dc:e5:5b:42:eb:f0", "ap": "hapbelite",
                  "radio": "wlan-ulrikashus-5ghz", "band": 5, "ssid": "ulrikashus", "signal_dbm": -68,
                  "tx_mbps": 433.3, "rx_mbps": 390, "uptime": 19013 }, ... ] }
 ```
 
-`total` counts each client once, even one seen on two APs. Names come from devices-known.conf. A MikroTik is read over
+`total` counts each client once, even one seen on two APs. Names come from devices-known.conf. An AP's `uptime` is in
+seconds. A radio's `rx_bps` / `tx_bps` are its traffic over the air since the last round - rx from its clients, tx to them
+(its interface's byte counters: a MikroTik's over the API, an Edimax's over SNMP) - and the AP's, its radios' together;
+none until the second round, or after a counter restarts. A WiFi 7 hAP counts its multi-link traffic on the MLD interface,
+not the per-band ones (which read 0): together they're still the AP's. A MikroTik is read over
 its RouterOS API, which needs `ROUTEROS_USER` / `ROUTEROS_PASS` in the environment: the unit reads them from
 `/var/lib/nettmon/credentials` (root only; a read-only user with the `api` and `read` policies is enough). An Edimax
 answers SNMP, its signal in % (`signal_pct`); with `rssi`, dBm over SSH as well, which needs `WIFI_PASS` and takes a

@@ -389,6 +389,20 @@ function seconds(v) {
 }
 const drop = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v != null && v !== '-'));
 
+// a radio's traffic: its byte counters at the last round (ap|radio -> { t, rx, tx }), for the rates between rounds
+const wifiBytes = {};
+function wifiRates(label, radio, now) {
+    const key = `${label}|${radio.name}`;
+    const was = wifiBytes[key];
+    if (radio.rx_bytes == null || radio.tx_bytes == null) {
+        delete wifiBytes[key];
+        return {};
+    }
+    wifiBytes[key] = { t: now, rx: radio.rx_bytes, tx: radio.tx_bytes };
+    if (!was || now <= was.t || radio.rx_bytes < was.rx || radio.tx_bytes < was.tx) return {}; // the first round, or the counter restarted
+    return { rx_bps: Math.round(((radio.rx_bytes - was.rx) * 8) / (now - was.t)), tx_bps: Math.round(((radio.tx_bytes - was.tx) * 8) / (now - was.t)) };
+}
+
 const wifiWas = {};
 async function wifiRound(readers) {
     const results = await Promise.all(
@@ -422,15 +436,21 @@ async function wifiRound(readers) {
                     uptime: seconds(c.uptime),
                 })
             );
+        // each radio's traffic over the air since the last round (rx from its clients, tx to them); the AP's, theirs together
+        const now = Date.now() / 1000;
+        const radios = r.radios.map((x) => ({
+            ...drop({ name: x.name, band: x.band, channel: x.channel, freq: x.freq, width: x.width, clients: x.peers != null && x.peers !== '' && !isNaN(Number(x.peers)) ? Number(x.peers) : null, disabled: x.disabled || null }),
+            ...wifiRates(ap.label, x, now),
+        }));
+        const rated = radios.filter((x) => x.rx_bps != null);
         return {
             label: ap.label,
             host: ap.host,
             reachable: true,
-            ...drop({ board: r.board, version: r.version }),
+            ...drop({ board: r.board, version: r.version, uptime: seconds(r.uptime) }),
             clients: r.clients.length,
-            radios: r.radios.map((x) =>
-                drop({ name: x.name, band: x.band, channel: x.channel, freq: x.freq, width: x.width, clients: x.peers != null && x.peers !== '' && !isNaN(Number(x.peers)) ? Number(x.peers) : null, disabled: x.disabled || null })
-            ),
+            ...(rated.length ? { rx_bps: rated.reduce((a, x) => a + x.rx_bps, 0), tx_bps: rated.reduce((a, x) => a + x.tx_bps, 0) } : {}),
+            radios,
         };
     });
     const unique = new Set(clients.map((c) => c.mac)).size;

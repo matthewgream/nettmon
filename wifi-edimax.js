@@ -179,6 +179,8 @@ const OID = {
     basePortIf: '1.3.6.1.2.1.17.1.4.1.2', // dot1dBasePortIfIndex: .<port> = ifIndex
     ifDescr: '1.3.6.1.2.1.2.2.1.2', // ifDescr:              .<ifIndex> = name
     ifPhys: '1.3.6.1.2.1.2.2.1.6', // ifPhysAddress:        .<ifIndex> = MAC (the radio's BSSID)
+    ifHCIn: '1.3.6.1.2.1.31.1.1.1.6', // ifHCInOctets:         .<ifIndex> = bytes received (a radio's: from its clients)
+    ifHCOut: '1.3.6.1.2.1.31.1.1.1.10', // ifHCOutOctets:        .<ifIndex> = bytes sent (a radio's: to its clients)
     radio: '1.3.6.1.4.1.3822.2000.1', // Edimax per-radio config: .<col>.<ifIndex>
 };
 
@@ -234,6 +236,13 @@ function indexToMac(index) {
     return parts.map((n) => Number(n).toString(16).padStart(2, '0')).join(':');
 }
 
+// A Counter64 arrives as a Buffer (big-endian), a Counter32 as a number.
+function counterValue(v) {
+    if (v == null) return null;
+    if (Buffer.isBuffer(v)) return v.length ? Number(BigInt(`0x${v.toString('hex')}`)) : 0;
+    return Number(v);
+}
+
 function valueToString(v) {
     if (v == null) return '';
     if (Buffer.isBuffer(v)) return v.toString('latin1').replace(/\0+$/, '');
@@ -258,7 +267,7 @@ async function readClients(opts = {}) {
     // a garbled reply is an 'error' event on the session, which unheard ends the process (as poe-mikrotik.js's openSession)
     session.on('error', (e) => console.error(`snmp ${o.host}: dropped a reply that does not parse: ${e.message}`));
     try {
-        const [sys, upTime, sta, fdb, portIf, ifName, radioCfg, ifPhys] = await Promise.all([
+        const [sys, upTime, sta, fdb, portIf, ifName, radioCfg, ifPhys, ifIn, ifOut] = await Promise.all([
             walkOid(session, OID.sysDescr),
             walkOid(session, OID.sysUpTime).catch(() => ({})),
             walkOid(session, STA),
@@ -267,6 +276,8 @@ async function readClients(opts = {}) {
             walkOid(session, OID.ifDescr).catch(() => ({})),
             walkOid(session, OID.radio).catch(() => ({})),
             walkOid(session, OID.ifPhys).catch(() => ({})),
+            walkOid(session, OID.ifHCIn).catch(() => ({})),
+            walkOid(session, OID.ifHCOut).catch(() => ({})),
         ]);
 
         // bridge port -> interface name, so a client's MAC can be attributed to a radio.
@@ -322,7 +333,10 @@ async function readClients(opts = {}) {
             // which is how a walk-test reading gets matched back to a specific radio.
             const raw = ifPhys[ifIndex];
             const mac = Buffer.isBuffer(raw) && raw.length === 6 ? [...raw].map((b) => b.toString(16).padStart(2, '0')).join(':') : null;
-            radios.push({ name: nm, mac, band_ghz: nm.startsWith('ra') ? 2.4 : 5, disabled: !cols.channel, ...cols });
+            // its byte counters: what went over the air (rx from its clients, tx to them)
+            const rx = counterValue(ifIn[ifIndex]),
+                tx = counterValue(ifOut[ifIndex]);
+            radios.push({ name: nm, mac, band_ghz: nm.startsWith('ra') ? 2.4 : 5, disabled: !cols.channel, ...cols, ...(rx != null && tx != null ? { rx_bytes: rx, tx_bytes: tx } : {}) });
         }
 
         return { host: o.host, sysDescr: valueToString(sys['0']), uptime: fmtUptime(upTime['0']), clients, known, radios };

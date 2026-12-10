@@ -229,6 +229,26 @@ async function fetchRadios(api) {
     return { stack: null, radios: [] };
 }
 
+// Each radio's byte counters, by name: its interface's, so what went over the air - rx from its clients, tx to them (a
+// radio the API gives no counters for is left out).
+async function fetchTraffic(api, names) {
+    const want = new Set(names);
+    const out = {};
+    let ifaces;
+    try {
+        ifaces = (await api.talk(['/interface/print', '=stats'])).filter((s) => s[0] === '!re').map(sentenceToObj);
+    } catch {
+        return out;
+    }
+    for (const i of ifaces) {
+        const name = pick(i, 'name');
+        const rx = Number(pick(i, 'rx-byte')),
+            tx = Number(pick(i, 'tx-byte'));
+        if (want.has(name) && Number.isFinite(rx) && Number.isFinite(tx)) out[name] = { rx, tx };
+    }
+    return out;
+}
+
 async function fetchSystem(api) {
     try {
         const r = sentenceToObj(((await api.talk(['/system/resource/print'])).filter((s) => s[0] === '!re') || [])[0] || []);
@@ -342,7 +362,11 @@ async function readClients(opts = {}) {
         const { path, clients } = await fetchClients(api);
         const sys = await fetchSystem(api);
         const { stack, radios } = await fetchRadios(api);
-        return { host: o.host, path, stack, sys, radios, clients, known: loadKnownDevices() };
+        const traffic = await fetchTraffic(
+            api,
+            radios.map((r) => r.name)
+        );
+        return { host: o.host, path, stack, sys, radios, traffic, clients, known: loadKnownDevices() };
     } finally {
         api.close();
     }
@@ -498,4 +522,4 @@ if (require.main === module)
         process.exit(1);
     });
 
-module.exports = { readClients, readBlocks, addBlock, delBlock, parseChannel, fetchClients, fetchRadios, fetchSystem, sentenceToObj, pick, fmtSignal, fmtRate, fmtBytes, splitPair };
+module.exports = { readClients, readBlocks, addBlock, delBlock, parseChannel, fetchClients, fetchRadios, fetchTraffic, fetchSystem, sentenceToObj, pick, fmtSignal, fmtRate, fmtBytes, splitPair };

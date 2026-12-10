@@ -122,6 +122,8 @@ async function readMikrotik(dev) {
             peers: radio.peers,
             slave: radio.slave,
             disabled: radio.disabled,
+            rx_bytes: r.traffic && r.traffic[radio.name] ? r.traffic[radio.name].rx : null, // over the air: from its clients
+            tx_bytes: r.traffic && r.traffic[radio.name] ? r.traffic[radio.name].tx : null, // ... to them
         })),
         clients: r.clients.map((c) => {
             const mac = mikrotik.pick(c, 'mac-address');
@@ -175,6 +177,8 @@ async function readEdimax(dev) {
             ccq: null,
             peers: r.clients.filter((c) => c.radio === radio.name).length,
             disabled: radio.disabled,
+            rx_bytes: radio.rx_bytes ?? null, // over the air: from its clients
+            tx_bytes: radio.tx_bytes ?? null, // ... to them
         })),
         clients: r.clients.map((c) => ({
             device: dev.label,
