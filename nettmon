@@ -11,10 +11,12 @@
 //   <topic>/wifi             the APs' radios and clients, every <wifi-interval> s (default 300), if wifi.<label> is set
 //
 // An expectation is what normal looks like for a device or one of its ports, as conditions on the fields
-// published for it (so anything published can be expected):
+// published for it (so anything published can be expected); or for several, each with its own conditions (a
+// word that isn't a condition starts the next): an AP's switch port and the AP itself, one check:
 //
-//   expect.<group>.<name>=<device>[:<port>] <field><op><value> ...
+//   expect.<group>.<name>=<device>[:<port>] <field><op><value> ... [<device>[:<port>] <field><op><value> ...]
 //   expect.links.ulrikashus=rbpro:uplink-ulrikashus link==up speed==1g rx==changing errors==steady
+//   expect.wifi.hapbelite=sw8p4s:network-wifi-mikrotik_hapbelite link==up watts>2 hapbelite reachable==true uptime>15m
 //
 //   ops        ==  !=  >  <  >=  <=
 //   values     a number, true/false or a word; with units where the field has them: speed 1g, 100m (Mbps);
@@ -24,8 +26,10 @@
 //   <port>     its name, or #<ifIndex> for a name with spaces
 //
 // A failed reachable or link is down (the thing is gone); any other failure is degraded (it works, but not
-// as it should). A device that does not answer makes all its expectations down. A group is its worst
-// expectation, the whole its worst group. Failures describe themselves, in each check's "problem":
+// as it should). A device that does not answer makes all its expectations down; with several subjects, the
+// check is the worst of them (and its problems, the worst one's). A group is its worst expectation, the whole its
+// worst group. A check's values: the fields its conditions read, and a port's rx_bps and tx_bps always (to show
+// its traffic both ways). Failures describe themselves, in each check's "problem":
 //
 //   { "id": "links.ulrikashus", "group": "links", "name": "ulrikashus", "subject": "rbpro:uplink-ulrikashus",
 //     "ok": false, "state": "degraded", "since": "2026-11-25 11:02:30",
@@ -79,9 +83,9 @@ const { readDevice } = require('./port-status.js');
 
 // ---------------------------------------------------------------- units
 
-const SPEED = { '': 1, k: 0.001, m: 1, g: 1000 }; // to Mbps
-const DURATION = { '': 1, s: 1, m: 60, h: 3600, d: 86400 }; // to seconds
-const BPS = { '': 1, k: 1e3, m: 1e6, g: 1e9 }; // to bits/s
+const SPEED = { '': 1, 'k': 0.001, 'm': 1, 'g': 1000 }; // to Mbps
+const DURATION = { '': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400 }; // to seconds
+const BPS = { '': 1, 'k': 1e3, 'm': 1e6, 'g': 1e9 }; // to bits/s
 const KIND = { speed: SPEED, uptime: DURATION, rx_bps: BPS, tx_bps: BPS };
 // a failure of these means the thing is gone (down), of anything else that it is not as it should be (degraded)
 const HARD = new Set(['reachable', 'link']);
@@ -133,8 +137,10 @@ const WIFI_INTERVAL = (Number(cfg['wifi-interval']) || 300) * 1000;
 if (!DEVICES.length) fail('no device.<label>=<host> lines');
 const LABELS = new Set(DEVICES.map((d) => d.label));
 
+const CONDITION = /^([a-z][a-z0-9_]*)(==|!=|>=|<=|>|<)(.+)$/;
+
 function parseCondition(text, where) {
-    const m = /^([a-z][a-z0-9_]*)(==|!=|>=|<=|>|<)(.+)$/.exec(text);
+    const m = CONDITION.exec(text);
     if (!m) fail(`${where}: '${text}' is not <field><op><value>`);
     const [, field, op, raw] = m;
     const counter = /^(changing|steady)(?:\/(.+))?$/.exec(raw);
@@ -162,12 +168,20 @@ const EXPECT = Object.entries(cfg)
     .map(([k, v]) => {
         const m = /^expect\.([a-z0-9_-]+)\.([a-z0-9_-]+)$/.exec(k);
         if (!m) fail(`${k}: not expect.<group>.<name>`);
-        const [subject, ...conds] = v.split(/\s+/).filter(Boolean);
-        if (!subject || !conds.length) fail(`${k}: needs <device>[:<port>] and at least one condition`);
-        const colon = subject.indexOf(':');
-        const label = colon < 0 ? subject : subject.slice(0, colon);
-        if (!LABELS.has(label)) fail(`${k}: no device.${label}`);
-        return { id: `${m[1]}.${m[2]}`, group: m[1], name: m[2], subject, label, port: colon < 0 ? null : subject.slice(colon + 1), conds: conds.map((c) => parseCondition(c, k)) };
+        // its subjects, each with its conditions: a word that isn't a condition starts the next
+        const parts = [];
+        for (const word of v.split(/\s+/).filter(Boolean)) {
+            if (parts.length && CONDITION.test(word)) {
+                parts[parts.length - 1].conds.push(parseCondition(word, k));
+                continue;
+            }
+            const colon = word.indexOf(':');
+            const label = colon < 0 ? word : word.slice(0, colon);
+            if (!LABELS.has(label)) fail(`${k}: no device.${label}`);
+            parts.push({ subject: word, label, port: colon < 0 ? null : word.slice(colon + 1), conds: [] });
+        }
+        if (!parts.length || parts.some((p) => !p.conds.length)) fail(`${k}: needs <device>[:<port>] and at least one condition (each subject)`);
+        return { id: `${m[1]}.${m[2]}`, group: m[1], name: m[2], subject: parts[0].subject, parts };
     });
 
 // ---------------------------------------------------------------- state
@@ -245,24 +259,25 @@ const started = Date.now() / 1000;
 // counter histories: <subject>|<field> -> { samples: [[t, v]], changed: t }; changed starts at nettmon's start, so
 // a counter has a window's grace before it can be 'not changing'
 const history = {};
-const SPAN = Math.max(WINDOW, ...EXPECT.flatMap((e) => e.conds.filter((c) => c.counter).map((c) => c.window))) + INTERVAL / 1000;
+const SPAN = Math.max(WINDOW, ...EXPECT.flatMap((e) => e.parts.flatMap((p) => p.conds.filter((c) => c.counter).map((c) => c.window)))) + INTERVAL / 1000;
 
-function subjectOf(e, byLabel) {
-    const dev = byLabel[e.label];
-    if (!dev || !dev.reachable) return { problem: `${e.label} unreachable${dev && dev.error ? `: ${dev.error}` : ''}` };
-    if (!e.port) return { obj: dev };
-    const port = e.port.startsWith('#') ? dev.ports.find((p) => p.index === Number(e.port.slice(1))) : dev.ports.find((p) => p.name === e.port);
-    return port ? { obj: port } : { problem: `no port ${e.port} on ${e.label}` };
+// an expectation's subject (one of its parts): the device, or its port
+function subjectOf(part, byLabel) {
+    const dev = byLabel[part.label];
+    if (!dev || !dev.reachable) return { problem: `${part.label} unreachable${dev && dev.error ? `: ${dev.error}` : ''}` };
+    if (!part.port) return { obj: dev };
+    const port = part.port.startsWith('#') ? dev.ports.find((p) => p.index === Number(part.port.slice(1))) : dev.ports.find((p) => p.name === part.port);
+    return port ? { obj: port } : { problem: `no port ${part.port} on ${part.label}` };
 }
 
 function record(byLabel, now) {
-    for (const e of EXPECT) {
-        const { obj } = subjectOf(e, byLabel);
+    for (const part of EXPECT.flatMap((e) => e.parts)) {
+        const { obj } = subjectOf(part, byLabel);
         if (!obj) continue;
-        for (const c of e.conds.filter((c) => c.counter)) {
+        for (const c of part.conds.filter((c) => c.counter)) {
             const v = obj[c.field];
             if (v == null) continue;
-            const key = `${e.subject}|${c.field}`;
+            const key = `${part.subject}|${c.field}`;
             const h = (history[key] = history[key] || { samples: [], changed: started });
             const last = h.samples[h.samples.length - 1];
             if (last && last[0] === now) continue; // the same subject and field in another expectation
@@ -307,20 +322,24 @@ function evaluate(states) {
     const byLabel = Object.fromEntries(states.map((s) => [s.label, s]));
     record(byLabel, now);
     const checks = EXPECT.map((e) => {
-        const { obj, problem } = subjectOf(e, byLabel);
-        let state, problems, values;
-        if (!obj) [state, problems] = ['down', [problem]];
-        else {
-            values = {};
-            for (const c of e.conds) {
+        let values;
+        const results = e.parts.map((part) => {
+            const { obj, problem } = subjectOf(part, byLabel);
+            if (!obj) return { state: 'down', problems: [problem] };
+            values = values || {};
+            for (const c of part.conds) {
                 if (obj[c.field] !== undefined) values[c.field] = obj[c.field];
                 if ((c.field === 'rx' || c.field === 'tx') && obj[`${c.field}_bps`] !== undefined) values[`${c.field}_bps`] = obj[`${c.field}_bps`];
             }
-            const failed = e.conds.map((c) => ({ hard: HARD.has(c.field), text: test(c, obj, e.subject, now) })).filter((f) => f.text);
+            if (part.port) for (const f of ['rx_bps', 'tx_bps']) if (obj[f] !== undefined) values[f] = obj[f]; // a port's traffic both ways, to show
+            const failed = part.conds.map((c) => ({ hard: HARD.has(c.field), text: test(c, obj, part.subject, now) })).filter((f) => f.text);
             const hard = failed.filter((f) => f.hard);
             // once it is down, the rest (speed, traffic, ...) follow from that and would only be noise
-            [state, problems] = hard.length ? ['down', hard.map((f) => f.text)] : failed.length ? ['degraded', failed.map((f) => f.text)] : ['ok', []];
-        }
+            return hard.length ? { state: 'down', problems: hard.map((f) => f.text) } : failed.length ? { state: 'degraded', problems: failed.map((f) => f.text) } : { state: 'ok', problems: [] };
+        });
+        // several subjects: the worst of them, and its problems (the others' follow from it, or wait their turn)
+        const state = worst(results.map((r) => r.state));
+        const problems = results.filter((r) => r.state === state).flatMap((r) => r.problems);
         const was = checkWas[e.id];
         const since = was && was.state === state ? was.since : localTime();
         checkWas[e.id] = { state, since };
@@ -330,6 +349,7 @@ function evaluate(states) {
             group: e.group,
             name: e.name,
             subject: e.subject,
+            ...(e.parts.length > 1 ? { subjects: e.parts.map((p) => p.subject) } : {}),
             ok: state === 'ok',
             state,
             since,
@@ -345,10 +365,12 @@ function evaluate(states) {
 // ---------------------------------------------------------------- wifi
 
 // wifi-status.js's readers give display strings ("-61dBm", "866.7Mbps", "1d2h3m"); the numbers, for the archive
-const num = (re, scale = 1) => (v) => {
-    const m = re.exec(String(v == null ? '' : v));
-    return m ? Math.round(Number(m[1]) * scale * 1000) / 1000 : null;
-};
+const num =
+    (re, scale = 1) =>
+    (v) => {
+        const m = re.exec(String(v == null ? '' : v));
+        return m ? Math.round(Number(m[1]) * scale * 1000) / 1000 : null;
+    };
 const dbm = num(/^(-?\d+(?:\.\d+)?)\s*dBm/i);
 const pct = num(/^(\d+(?:\.\d+)?)%/);
 function mbps(v) {
@@ -406,7 +428,9 @@ async function wifiRound(readers) {
             reachable: true,
             ...drop({ board: r.board, version: r.version }),
             clients: r.clients.length,
-            radios: r.radios.map((x) => drop({ name: x.name, band: x.band, channel: x.channel, freq: x.freq, width: x.width, clients: x.peers != null && x.peers !== '' && !isNaN(Number(x.peers)) ? Number(x.peers) : null, disabled: x.disabled || null })),
+            radios: r.radios.map((x) =>
+                drop({ name: x.name, band: x.band, channel: x.channel, freq: x.freq, width: x.width, clients: x.peers != null && x.peers !== '' && !isNaN(Number(x.peers)) ? Number(x.peers) : null, disabled: x.disabled || null })
+            ),
         };
     });
     const unique = new Set(clients.map((c) => c.mac)).size;

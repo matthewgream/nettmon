@@ -51,16 +51,17 @@ if nettmon itself does.
 ## Expectations
 
 What normal looks like, for a device or one of its ports, as conditions on the fields published for it, so anything
-published can be expected:
+published can be expected; or for several, each with its own conditions - a word that isn't a condition starts the
+next - so one thing is one check (an AP: its switch port, and the AP itself):
 
 ```
-expect.<group>.<name>=<device>[:<port>] <field><op><value> ...
+expect.<group>.<name>=<device>[:<port>] <field><op><value> ... [<device>[:<port>] <field><op><value> ...]
 
 expect.internet.wan=rbpro:wan link==up speed==1g rx==changing tx==changing errors==steady
 expect.links.ulrikashus=rbpro:uplink-ulrikashus link==up speed==1g rx==changing errors==steady
 expect.power.mormorshus=rbpro on_battery==false
-expect.wifi.hapbelite=sw8p4s:network-wifi-mikrotik_hapbelite link==up poe==powered-on watts>2 rx==changing
-expect.gear.hapbelite=hapbelite reachable==true uptime>15m temperature<70
+expect.wifi.hapbelite=sw8p4s:network-wifi-mikrotik_hapbelite link==up poe==powered-on watts>2 rx==changing hapbelite reachable==true uptime>15m temperature<70
+expect.wifi.rb911g=rb911g reachable==true uptime>15m rb911g:uplink-mormorshus link==up
 ```
 
 - ops: `==` `!=` `>` `<` `>=` `<=`; values: a number, `true`/`false` or a word, with units where the field has them:
@@ -71,7 +72,8 @@ expect.gear.hapbelite=hapbelite reachable==true uptime>15m temperature<70
 
 A failed `reachable` or `link` is **down** (the thing is gone); any other failure is **degraded** (it works, but not
 as it should: a slow link, no traffic, errors, low power, a reboot). A device that does not answer makes all its
-expectations down. A group is its worst expectation, the whole its worst group:
+expectations down. With several subjects, a check is the worst of them, with that one's problems (and `subjects`,
+all of them; `subject` stays the first). A group is its worst expectation, the whole its worst group:
 
 ```json
 { "timestamp": 1795600070, "state": "degraded",
@@ -83,7 +85,8 @@ expectations down. A group is its worst expectation, the whole its worst group:
 ```
 
 Failures describe themselves (`problem`); `since` is when the check entered its state; `values` are the fields its
-conditions read. A counter has a window's grace after nettmon starts before it can be "not changing".
+conditions read, and a port's `rx_bps` and `tx_bps` always (its traffic both ways, to show; the port's view: rx is what
+came in from what's plugged into it). A counter has a window's grace after nettmon starts before it can be "not changing".
 
 ## Wifi
 
