@@ -19,6 +19,8 @@
 //     ./port-status.js poe          only PoE-capable ports
 //     ./port-status.js sw8p4s       only the named device(s), by label or host
 //     ./port-status.js json         the same data as JSON, for piping
+//     ./port-status.js --check      also have each RouterOS device ask MikroTik if there is a newer
+//                                   release in its channel. It only asks; it installs nothing
 //     ./port-status.js help
 //
 //   The filters combine: ./port-status.js poe up omnitik
@@ -27,14 +29,16 @@
 //
 //   Environment:
 //     POE_COMMUNITY   SNMP community (default public)
+//     ROUTEROS_USER / ROUTEROS_PASS / ROUTEROS_API_PORT   for --check only (default admin, -, 8728)
 //
-// Everything is read over SNMP, so no credentials are needed and the SwOS switches (CSS318,
-// GPEN21) report alongside the RouterOS ones. Devices are read concurrently; one that is
+// Everything is read over SNMP, so no credentials are needed (but for --check, which goes over
+// the RouterOS API) and the SwOS switches (CSS318, GPEN21) report alongside the RouterOS ones. Devices are read concurrently; one that is
 // unreachable is reported in place and the rest still print.
 
 const fs = require('fs');
 const snmp = require('net-snmp');
 const poe = require('./poe-mikrotik.js');
+const { sentenceToObj } = require('./wifi-mikrotik.js');
 
 // The devices to poll, in cabling order. `label` is what appears in the Device column and
 // matches wifi-status.js where a device is in both; the full host is shown once in the
@@ -130,6 +134,31 @@ async function readDevice(dev) {
     };
 }
 
+// --check: /system package update check-for-updates, which has the device ask MikroTik for the
+// newest release in the channel it follows (stable, long-term, ...). It downloads and installs
+// nothing; the device only remembers the answer. -> { channel, latest } or { error }
+async function checkUpdate(host) {
+    const api = new poe.RouterOS(host, parseInt(process.env.ROUTEROS_API_PORT || '8728', 10), process.env.ROUTEROS_USER || 'admin', process.env.ROUTEROS_PASS);
+    // The client waits for ever for an answer that does not come: give it one.
+    const fail = (why) => api.queue?.[0]?.push(['!fatal', why]);
+    const ask = async () => {
+        await api.connect();
+        api.sock.on('close', () => fail('connection closed'));
+        await api.login();
+        // It answers in steps, "finding out latest version..." and then the outcome.
+        return sentenceToObj((await api.talk(['/system/package/update/check-for-updates'])).filter((r) => r[0] === '!re').pop() || []);
+    };
+    try {
+        const r = await withTimeout(ask(), 20000, 'API');
+        return r['latest-version'] ? { channel: r.channel, latest: r['latest-version'] } : { channel: r.channel, error: r.status || 'no answer' };
+    } catch (e) {
+        fail('timed out');
+        return { error: e.message.replace(/^!(trap|fatal): /, '').replace(/^.*=message=/, '') };
+    } finally {
+        api.sock?.destroy();
+    }
+}
+
 // ---------------------------------------------------------------- output
 
 function table(head, rows, indent = '  ') {
@@ -174,8 +203,8 @@ function fmtVolts(volts) {
     return volts.map((x) => `${x.name.replace(/-?voltage$/, '')} ${x.volts.toFixed(1)}V`).join(', ');
 }
 
-// RouterOS can only say what the latest release is by asking MikroTik, so the yardstick is the
-// estate itself: a device behind the newest RouterOS of its own major version (6.x against
+// RouterOS can only say what the latest release is by asking MikroTik, which it does for --check.
+// Without that (or for a device whose check failed) the yardstick is the estate itself: a device behind the newest RouterOS of its own major version (6.x against
 // 6.x, 7.x against 7.x) among the devices read is due a bump, so naming one device on the
 // command line leaves it nothing to compare with. SwOS is left out: its versions belong to
 // each product line, so a CSS318 and a GPEN21 are not comparable.
@@ -201,10 +230,14 @@ function routerosNewest(ok) {
     }
     // -> the device with the newer release, or null when r is level with the newest
     return (r) => {
+        if (r.update?.latest) return null; // it knows better
         const n = r.os === 'RouterOS' && r.version && newest[r.version.split('.')[0]];
         return n && cmpVersion(r.version, n.version) < 0 ? n : null;
     };
 }
+
+// the newer release that --check found, or null
+const released = (r) => (r.update?.latest && r.version && cmpVersion(r.version, r.update.latest) < 0 ? r.update.latest : null);
 
 function report(results, filter) {
     const ok = results.filter((r) => !r.error);
@@ -226,7 +259,7 @@ function report(results, filter) {
                       r.label,
                       r.host,
                       r.board,
-                      aheadOf(r) ? `${r.version} → ${aheadOf(r).version}` : r.version,
+                      released(r) || aheadOf(r) ? `${r.version} → ${released(r) || aheadOf(r).version}` : r.version,
                       routerbootBehind(r) ? `${r.firmware} → ${r.firmwareUpgrade}` : r.firmware,
                       fmtUptime(r.uptime),
                       fmtVolts(r.volts),
@@ -271,6 +304,9 @@ function report(results, filter) {
     // refused to power what is plugged into it, which no other column makes obvious.
     for (const p of ports) if (p.poe && p.poeStatus.code > 3) notes.push(`${p.device} ${p.name}: PoE ${p.poeStatus.label} — the port is refusing to power the device`);
     for (const r of ok) if (aheadOf(r)) notes.push(`${r.label} runs RouterOS ${r.version}; ${aheadOf(r).label} already has ${aheadOf(r).version}`);
+    for (const [what, list] of Object.entries(Object.groupBy(ok.filter(released), (r) => `${released(r)} (${r.update.channel})`))) notes.push(`RouterOS ${what} is out: ${list.map((r) => r.label).join(', ')}`);
+    if (filter.check && !ok.some((r) => released(r) || r.update?.error)) notes.push('RouterOS is the latest of its channel on every device that has it');
+    for (const r of ok) if (r.update?.error) notes.push(`${r.label}: the update check failed: ${r.update.error}`);
     const bootBehind = ok.filter(routerbootBehind);
     if (bootBehind.length) notes.push(`RouterBOOT is older than the one its RouterOS carries on ${bootBehind.map((r) => r.label).join(', ')} — /system routerboard upgrade, then reboot`);
     if (notes.length) {
@@ -294,8 +330,8 @@ async function main() {
         );
         return;
     }
-    const filter = { up: args.includes('up'), poe: args.includes('poe'), json: args.includes('json') };
-    const wanted = args.filter((a) => !['up', 'poe', 'json'].includes(a)).map((a) => a.toLowerCase());
+    const filter = { up: args.includes('up'), poe: args.includes('poe'), json: args.includes('json'), check: args.includes('check') };
+    const wanted = args.filter((a) => !['up', 'poe', 'json', 'check'].includes(a)).map((a) => a.toLowerCase());
     const unknown = wanted.filter((w) => !DEVICES.some((d) => d.label === w || d.host.toLowerCase() === w));
     if (unknown.length) {
         console.error(`Error: no device "${unknown.join('", "')}" — known: ${DEVICES.map((d) => d.label).join(', ')}`);
@@ -303,7 +339,16 @@ async function main() {
     }
     const devices = wanted.length ? DEVICES.filter((d) => wanted.includes(d.label) || wanted.includes(d.host.toLowerCase())) : DEVICES;
 
-    const settled = await Promise.allSettled(devices.map(readDevice));
+    if (filter.check && !process.env.ROUTEROS_PASS) {
+        console.error('Error: --check needs ROUTEROS_PASS (and ROUTEROS_USER, default "admin").');
+        process.exit(1);
+    }
+
+    const read = async (dev) => {
+        const r = await readDevice(dev);
+        return filter.check && r.os === 'RouterOS' ? { ...r, update: await checkUpdate(dev.host) } : r;
+    };
+    const settled = await Promise.allSettled(devices.map(read));
     const results = settled.map((s, i) => (s.status === 'fulfilled' ? s.value : { ...devices[i], error: s.reason.message, ports: [] }));
 
     if (filter.json) console.log(JSON.stringify(results, null, 2));
