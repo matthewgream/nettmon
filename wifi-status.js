@@ -22,14 +22,20 @@
 //     ./wifi-status.js block-del <ap|all> <mac>
 //     ./wifi-status.js help
 //
-//   <ap> is a label (hapbelite, omnitik, rb911g, edimax) or a host. Every AP broadcasts the same
-//   SSID, so a client blocked on one AP just joins another: `all` is usually the one you want.
+//   <ap> is a label (hapbelite, omnitik, rb911g, eap653 or edimax) or a host. Every AP broadcasts
+//   the same SSID, so a client blocked on one AP just joins another: `all` is usually the one you want.
+//
+//   The APs are nettmon's: the wifi.<label>=<host> <kind> lines of its config (NETTMON_CONFIG, default
+//   /etc/default/nettmon), so the daemon and this tool follow one list, and swapping an AP (the Edimax
+//   and the TP-Link EAP653 that stands in for it) is one edit there. Without that file, a built-in list.
 //
 //   Live view:  watch -n5 ./wifi-status.js
 //
 //   Environment:
 //     ROUTEROS_USER / ROUTEROS_PASS   RouterOS API credentials (required)
 //     WIFI_USER / WIFI_PASS           Edimax admin credentials (its dBm reading, and its blocks)
+//     TPLINK_USER / TPLINK_PASS       TP-Link EAP web login (everything it reports comes that way)
+//     NETTMON_CONFIG                  nettmon's config, for its wifi.* lines (the APs)
 //     DEVICES_KNOWN                   devices-known.conf
 //
 // Blocking: on the MikroTiks a block is an access-list entry placed at the top of the list.
@@ -37,7 +43,9 @@
 // authentication=no. A block on a MikroTik also disconnects the client if it is connected.
 // On the Edimax a block is an entry in its MAC filter, which must already be in Blacklist mode.
 // Each Edimax change takes ~25s and restarts its radios, so all of its clients reconnect.
-// See the MAC blocking sections in wifi-mikrotik.js and wifi-edimax.js.
+// On a TP-Link EAP a block is an entry in its blocked-client list: at once, no restart, and a
+// connected client is disconnected. See the MAC blocking sections in wifi-mikrotik.js,
+// wifi-edimax.js and wifi-tplink.js.
 //
 // Each AP is read concurrently — they are separate connections, so nothing races. Within a
 // single RouterOS box the reads stay sequential, for the reason wifi-mikrotik.js documents.
@@ -47,18 +55,41 @@
 
 const mikrotik = require('./wifi-mikrotik.js');
 const edimax = require('./wifi-edimax.js');
+const tplink = require('./wifi-tplink.js');
 const { nameFor, loadKnownDevices } = require('./devices-known.js');
+
+const KINDS = ['mikrotik', 'edimax', 'tplink'];
 
 // The APs to poll. `label` is what appears in the Device column — short on purpose, because
 // it repeats on every client row; the full host is shown once in the Devices table.
-const DEVICES = [
+const BUILT_IN = [
     { host: 'uh-hapbelite', label: 'hapbelite', kind: 'mikrotik' },
     { host: 'st-rbomnitikpg-5hacd', label: 'omnitik', kind: 'mikrotik' },
     { host: '192.168.0.29', label: 'rb911g', kind: 'mikrotik' },
-    // rssi costs an SSH login to a 2008-vintage dropbear (~12s) and is the only way to get
-    // dBm out of this box; worth it here because dBm is the column being compared across APs.
-    { host: 'AP74DA38682014', label: 'edimax', kind: 'edimax', rssi: true },
+    { host: 'EAP653-F0-09-0D-F6-D4-64', label: 'eap653', kind: 'tplink' },
 ];
+
+// nettmon's wifi.<label>=<host> <kind> [rssi] lines, the same list the daemon polls; null without its config.
+function configuredAps(file = process.env.NETTMON_CONFIG || '/etc/default/nettmon') {
+    let text;
+    try {
+        text = require('fs').readFileSync(file, 'utf8');
+    } catch {
+        return null;
+    }
+    const aps = [];
+    for (const line of text.split('\n')) {
+        const m = /^\s*wifi\.([^=\s]+)\s*=\s*(\S+)(?:\s+(\S+))?/.exec(line);
+        if (!m) continue;
+        const kind = m[3] || 'mikrotik';
+        if (KINDS.includes(kind)) aps.push({ host: m[2], label: m[1], kind });
+    }
+    return aps.length ? aps : null;
+}
+
+// Here, interactively, the Edimax is always read with rssi: an SSH login to a 2008-vintage dropbear
+// (~12s) is the only way to get dBm out of it, worth it because dBm is the column compared across APs.
+const DEVICES = (configuredAps() || BUILT_IN).map((d) => (d.kind === 'edimax' ? { ...d, rssi: true } : d));
 
 // The loser of the race must be cleared. A pending setTimeout keeps the event loop alive, so
 // leaving it behind means the process sits there after the report has printed, until the
@@ -197,6 +228,51 @@ async function readEdimax(dev) {
     };
 }
 
+async function readTplink(dev) {
+    const r = await withTimeout(tplink.readClients({ host: dev.host }), 45000, dev.label);
+    return {
+        ...dev,
+        board: r.board,
+        version: r.version,
+        uptime: r.uptime,
+        stack: 'web',
+        radios: r.radios.map((radio) => ({
+            name: radio.name,
+            mac: radio.mac, // not reported: see wifi-tplink.js
+            channel: radio.channel,
+            freq: radio.freq,
+            band: radio.band_ghz,
+            width: radio.width,
+            proto: radio.proto,
+            power: radio.power,
+            noise: null,
+            ccq: null,
+            peers: r.clients.filter((c) => c.radio === radio.name).length,
+            disabled: radio.disabled,
+            rx_bytes: radio.rx_bytes, // over the air: from its clients
+            tx_bytes: radio.tx_bytes, // ... to them
+        })),
+        clients: r.clients.map((c) => ({
+            device: dev.label,
+            name: c.name,
+            mac: c.mac,
+            radio: c.radio,
+            band: c.band_ghz,
+            ssid: c.ssid,
+            signal: c.rssi_dbm != null ? `${c.rssi_dbm}dBm` : '-',
+            // the EAP gives one rate per client, not a TX and an RX: shown as the TX rate
+            tx: c.rate_mbps != null ? `${c.rate_mbps}Mbps` : '-',
+            rx: '-',
+            uptime: c.uptime,
+        })),
+    };
+}
+
+// One AP, whatever its kind: what nettmon's wifi round calls.
+function readAp(dev) {
+    return dev.kind === 'edimax' ? readEdimax(dev) : dev.kind === 'tplink' ? readTplink(dev) : readMikrotik(dev);
+}
+
 // ---------------------------------------------------------------- output
 
 function table(head, rows, indent = '  ') {
@@ -311,6 +387,10 @@ async function readBlocksOf(dev) {
             entries: r.entries.map((e) => ({ mac: e.mac, rule: blocking ? 'block' : r.enabled ? 'allow' : 'block (filter off)', block: blocking, interface: null, disabled: e.disabled, comment: e.comment })),
         };
     }
+    if (dev.kind === 'tplink') {
+        const r = await withTimeout(tplink.readBlocks({ host: dev.host }), 45000, dev.label);
+        return { ...dev, list: 'blocked clients', count: String(r.entries.length), entries: r.entries.map((e) => ({ mac: e.mac, rule: 'block', block: true, interface: null, disabled: false, comment: e.comment })) };
+    }
     const r = await withTimeout(mikrotik.readBlocks({ host: dev.host }), 30000, dev.label);
     return { ...dev, list: `${r.stack}/access-list`, count: String(r.entries.length), entries: r.entries };
 }
@@ -375,8 +455,9 @@ async function cmdBlockChange(add, apArg, macArg, commentWords) {
     console.log(`${add ? 'Blocking' : 'Unblocking'} ${macName(mac, known)} on ${devs.map((d) => d.label).join(', ')}${devs.some((d) => d.kind === 'edimax') ? '  (a change on the Edimax takes ~25s, and restarts its radios)' : ''}\n`);
     const settled = await Promise.allSettled(
         devs.map((d) => {
-            const p = d.kind === 'edimax' ? (add ? edimax.addBlock({ host: d.host }, mac) : edimax.delBlock({ host: d.host }, mac)) : add ? mikrotik.addBlock({ host: d.host }, mac, comment) : mikrotik.delBlock({ host: d.host }, mac);
-            return withTimeout(p, d.kind === 'edimax' ? 90000 : 30000, d.label);
+            const api = d.kind === 'edimax' ? edimax : d.kind === 'tplink' ? tplink : mikrotik;
+            const p = add ? api.addBlock({ host: d.host }, mac, comment) : api.delBlock({ host: d.host }, mac);
+            return withTimeout(p, d.kind === 'edimax' ? 90000 : d.kind === 'tplink' ? 45000 : 30000, d.label);
         })
     );
     const w = Math.max(...devs.map((d) => d.label.length));
@@ -438,7 +519,7 @@ async function main() {
     if (needsRouterOS(DEVICES)) requireRouterOS();
     loadKnownDevices(); // fail early and once if devices-known.conf is unreadable
 
-    const settled = await Promise.allSettled(DEVICES.map((d) => (d.kind === 'edimax' ? readEdimax(d) : readMikrotik(d))));
+    const settled = await Promise.allSettled(DEVICES.map(readAp));
     const results = settled.map((s, i) => (s.status === 'fulfilled' ? s.value : { ...DEVICES[i], error: s.reason.message, radios: [], clients: [] }));
 
     if (args.includes('json')) console.log(JSON.stringify(results, null, 2));
@@ -454,4 +535,4 @@ if (require.main === module)
         process.exit(1);
     });
 
-module.exports = { readMikrotik, readEdimax, DEVICES };
+module.exports = { readMikrotik, readEdimax, readTplink, readAp, DEVICES };

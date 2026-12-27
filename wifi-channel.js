@@ -21,8 +21,8 @@
 //   * 36-48 (5150-5250) is the only block with no DFS, so no radar check (CAC) on boot and
 //     no radar-forced channel moves — but it is INDOOR ONLY. It goes to the hAP, the main
 //     indoor 5GHz AP, so it is back the instant it reboots.
-//   * 52-64 is DFS and also indoor only: the Edimax holds it (it carries few 5GHz clients,
-//     so a radar event there costs little).
+//   * 52-64 is DFS and also indoor only: the Edimax holds it, or the TP-Link EAP653 in its place
+//     from 2026-12-26 (it carries few 5GHz clients, so a radar event there costs little).
 //   * 100-140 is the only range legal OUTDOORS, so the pole OmniTik must live there. 120-128
 //     overlaps weather radar and needs a 10-minute CAC; on auto the OmniTik landed on a
 //     non-standard 128-140 block and was dark for 11 minutes after a reboot. Pinned to the
@@ -47,7 +47,7 @@
 // re-associate — and on a DFS channel the radio then stays silent for the CAC (1 min, or
 // 10 min on weather-radar channels). Do not run it in the middle of something that matters.
 //
-// The Edimax is not managed here — it has no RouterOS API. Set its channels in the web UI;
+// The Edimax (and the EAP653 standing in for it) is not managed here — no RouterOS API. Set its channels in its web UI;
 // the plan below assumes it holds 11 (2.4GHz, 20MHz) and 52 (5GHz, 80MHz = 52-64).
 
 const fs = require('fs');

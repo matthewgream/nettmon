@@ -41,9 +41,13 @@
 //
 // The wifi clients come from the APs themselves (wifi-status.js's readers): a MikroTik over its RouterOS API, which
 // needs ROUTEROS_USER / ROUTEROS_PASS in the environment (the unit reads /var/lib/nettmon/credentials), an Edimax over
-// SNMP (its signal in %; with 'rssi', dBm over SSH, which needs WIFI_PASS):
+// SNMP (its signal in %; with 'rssi', dBm over SSH, which needs WIFI_PASS), a TP-Link EAP over its web UI (which needs
+// TPLINK_PASS, there too):
 //
-//   wifi.<label>=<host> mikrotik|edimax [rssi]
+//   wifi.<label>=<host> mikrotik|edimax|tplink [rssi]
+//
+// wifi-status.js reads the same lines, so the list is one place: the APs a swap changes (the Edimax and the TP-Link
+// EAP653 standing in for it) are swapped by commenting one out and the other in, here.
 //
 // Changes (a device's reachability, a reboot, battery, a port's link or PoE, each check's state, an AP's
 // reachability) go to the journal.
@@ -130,7 +134,7 @@ const WIFI = Object.entries(cfg)
     .filter(([k, v]) => k.startsWith('wifi.') && v)
     .map(([k, v]) => {
         const [host, kind = 'mikrotik', ...flags] = v.split(/\s+/);
-        if (!['mikrotik', 'edimax'].includes(kind)) fail(`${k}: kind '${kind}' is not mikrotik or edimax`);
+        if (!['mikrotik', 'edimax', 'tplink'].includes(kind)) fail(`${k}: kind '${kind}' is not mikrotik, edimax or tplink`);
         return { label: k.slice('wifi.'.length), host, kind, rssi: flags.includes('rssi') };
     });
 const WIFI_INTERVAL = (Number(cfg['wifi-interval']) || 300) * 1000;
@@ -407,7 +411,7 @@ const wifiWas = {};
 async function wifiRound(readers) {
     const results = await Promise.all(
         WIFI.map((ap) =>
-            (ap.kind === 'edimax' ? readers.readEdimax(ap) : readers.readMikrotik(ap)).then(
+            readers.readAp(ap).then(
                 (r) => ({ ap, r }),
                 (e) => ({ ap, error: e.message })
             )

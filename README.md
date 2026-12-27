@@ -10,7 +10,7 @@ it shares its code with.
 | `port-status.js` | every switch and router port in one table: link, speed, PoE, traffic, RouterOS and RouterBOOT versions, supply voltage; `--check` has each device ask MikroTik for a newer RouterOS (installs nothing) |
 | `poe-mikrotik.js` | one MikroTik's ports and PoE in detail; turns PoE on, off or power-cycles it, enables and disables ports |
 | `wifi-status.js` | every AP's radios and clients in one view, with signal and rates (`--rssi` for the Edimax's signal over SSH); and MAC blocking across the APs: `blocks [<ap>]`, `block-add <ap\|all> <mac> [comment]`, `block-del <ap\|all> <mac>` |
-| `wifi-mikrotik.js`, `wifi-edimax.js` | the per-vendor readers `wifi-status.js` uses, runnable on their own |
+| `wifi-mikrotik.js`, `wifi-edimax.js`, `wifi-tplink.js` | the per-vendor readers `wifi-status.js` uses, runnable on their own (`wifi-tplink.js`: a TP-Link EAP, over its web UI) |
 | `wifi-channel.js` | the channel plan: shows it against what the radios are on, applies it, reverts the last apply |
 | `wifi-ft.js` | turns 802.11r (fast transition) on or off across the MikroTik APs; `off` restores what `on` changed |
 
@@ -90,7 +90,7 @@ came in from what's plugged into it). A counter has a window's grace after nettm
 
 ## Wifi
 
-With `wifi.<label>=<host> mikrotik|edimax [rssi]` lines, nettmon also reads the APs themselves (`wifi-status.js`'s
+With `wifi.<label>=<host> mikrotik|edimax|tplink [rssi]` lines, nettmon also reads the APs themselves (`wifi-status.js`'s
 readers) every `wifi-interval` seconds (default 300), on a loop of its own so a slow AP never holds up the devices:
 
 ```json
@@ -106,13 +106,19 @@ readers) every `wifi-interval` seconds (default 300), on a loop of its own so a 
 
 `total` counts each client once, even one seen on two APs. Names come from devices-known.conf. An AP's `uptime` is in
 seconds. A radio's `rx_bps` / `tx_bps` are its traffic over the air since the last round - rx from its clients, tx to them
-(its interface's byte counters: a MikroTik's over the API, an Edimax's over SNMP) - and the AP's, its radios' together;
+(its interface's byte counters: a MikroTik's over the API, an Edimax's over SNMP, a TP-Link's from its web UI) - and the AP's, its radios' together;
 none until the second round, or after a counter restarts. A WiFi 7 hAP counts its multi-link traffic on the MLD interface,
 not the per-band ones (which read 0): together they're still the AP's. A MikroTik is read over
 its RouterOS API, which needs `ROUTEROS_USER` / `ROUTEROS_PASS` in the environment: the unit reads them from
 `/var/lib/nettmon/credentials` (root only; a read-only user with the `api` and `read` policies is enough). An Edimax
 answers SNMP, its signal in % (`signal_pct`); with `rssi`, dBm over SSH as well, which needs `WIFI_PASS` and takes a
-dozen seconds a time.
+dozen seconds a time. A TP-Link EAP (Omada, standalone) has neither a station table in SNMP nor a usable CLI, so it is
+read over its web UI's JSON, as its own pages do: `TPLINK_USER` / `TPLINK_PASS`, also from the credentials file. It gives
+real dBm, and one rate per client (as `tx_mbps`). Its login locks after repeated failures, so a wrong password stops at once.
+
+`wifi-status.js` polls the same `wifi.*` lines (from `/etc/default/nettmon`, or `NETTMON_CONFIG`), so one edit there
+changes the APs for both. That is how an AP is swapped: the TP-Link EAP653 took the Edimax's place on 2026-12-26, on
+the same port of the CRS112, and the Edimax's `wifi`, `expect` lines are commented out rather than removed.
 
 ## Alerts
 
@@ -143,8 +149,8 @@ instead when present, and is not committed. A config error (a bad condition, an 
 saying which line.
 
 The tools take their credentials from the environment, as before: `ROUTEROS_USER` / `ROUTEROS_PASS` for the
-RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax. nettmon reads over SNMP, and needs the RouterOS
-login only for the wifi clients (above).
+RouterOS API (the wifi tools, PoE control), `WIFI_PASS` for the Edimax, `TPLINK_USER` / `TPLINK_PASS` for a TP-Link EAP.
+nettmon reads over SNMP, and needs the RouterOS and TP-Link logins only for the wifi clients (above).
 Names for MACs come from `/opt/ostratakenebranna/devices/devices-known.conf` (`DEVICES_KNOWN` overrides it).
 
 ## Install

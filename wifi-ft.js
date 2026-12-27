@@ -25,8 +25,8 @@
 //     ROUTEROS_API_PORT  RouterOS API port     (default 8728)
 //
 // SCOPE — this only touches APs on the WifiWave2 stack (/interface/wifi). The RB911G
-// runs the legacy /interface/wireless stack, which has no FT at all, and the Edimax is
-// a different vendor entirely. Cross-vendor FT does not interoperate in practice: FT
+// runs the legacy /interface/wireless stack, which has no FT at all, and the Edimax (or the
+// TP-Link EAP653 in its place) is a different vendor entirely. Cross-vendor FT does not interoperate in practice: FT
 // needs a shared key hierarchy and mobility domain, so roams to and from those two stay
 // "hard" regardless. They are skipped with a note rather than silently ignored.
 //

@@ -104,6 +104,9 @@ async function readSystem(host) {
 
         const descr = v.descr || '';
         const swos = descr.match(/^(.*) SwOS v?(\S+)/);
+        // Not a MikroTik: a plain Linux agent (the TP-Link EAP653: "Linux EAP653 4.4.60 ..."), its model the hostname
+        const linux = !swos && !v.version ? descr.match(/^Linux (\S+)/) : null;
+        if (linux) return { os: 'Linux', board: linux[1], version: null, firmware: null, firmwareUpgrade: null, uptime: v.uptime, volts: [], tempC: null };
         return {
             os: swos ? 'SwOS' : 'RouterOS',
             board: swos ? swos[1] : v.board || descr.replace(/^RouterOS /, '').split(' ')[0] || null,
