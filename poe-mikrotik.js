@@ -103,6 +103,9 @@ const POE_STATUS = {
     13: 'no-valid-psu',
     14: 'controller-init',
     15: 'low-voltage-too-low',
+    // not in the MIB (it stops at 15): read off RouterOS 7.26rc4, whose log said low_voltage_pd_detected
+    // while SNMP said 17 - auto-on found what it takes for a low-voltage device, and won't power it
+    17: 'low-voltage-pd-detected',
 };
 
 // --- shared helpers ---------------------------------------------------------
