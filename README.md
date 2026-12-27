@@ -120,6 +120,29 @@ real dBm, and one rate per client (as `tx_mbps`). Its login locks after repeated
 changes the APs for both. That is how an AP is swapped: the TP-Link EAP653 took the Edimax's place on 2026-12-26, on
 the same port of the CRS112, and the Edimax's `wifi`, `expect` lines are commented out rather than removed.
 
+## Links' latency
+
+A link's view of the internet, from connmon on the hosts behind it: their internet probes (an HTTP request out, every
+few minutes), each on `system/connect/<host>/connectivity` - or, from an older connmon, among its events on
+`system/connect/<host>`:
+
+```
+connect.<group>.<name>=<host> ...
+connect.links.stolpe=vader adsb iotgate bastu
+```
+
+adds to that check's `values`, from the probes heard within `connect-stale` (default 15m): `latency_ms`, the best of those
+that answered (one slow or busy host doesn't make a slow link), `latency_at` (unix seconds: when that was), `probes` (how
+many were heard) and `answered` (how many of them got an answer; none: `latency_at` the newest one's):
+
+```json
+"values": { "link": "up", "speed": 1000, "rx_bps": 46000, "tx_bps": 167000, "latency_ms": 36, "latency_at": 1798388211, "probes": 3, "answered": 3 }
+```
+
+Shown (huuscon's network page puts it on the link's row), not yet checked: the check's state is still its expectation's, so
+nothing alerts on it. A host can be behind more than one link (the washhouse's bastu, behind the pole's too); the best
+answer is the link's figure, so a host further out only matters when it's the only one. `--once` doesn't wait for them.
+
 ## Alerts
 
 nettmon raises no alerts itself. mqtt-watchdog already turns JSON on MQTT into ntfy and email notifications, with hold
@@ -144,7 +167,8 @@ and the same for `degraded` with a longer hold, `alert.12` on `system/network/de
 
 `nettmon.cfg`, plain `key=value`: the MQTT server and topic, the interval, the SNMP community, `device.<label>=<host>`
 for each device to poll, `battery.<label>=<volts>` for a device fed from mains and a DC UPS at once, `changing-window`
-the `expect.<group>.<name>` lines, and `wifi.<label>` with `wifi-interval`. Installed as `/etc/default/nettmon`; a per-host `nettmon.<hostname>.cfg` is used
+the `expect.<group>.<name>` lines, `wifi.<label>` with `wifi-interval`, and `connect.<group>.<name>` with `connect-topic` and
+`connect-stale`. Installed as `/etc/default/nettmon`; a per-host `nettmon.<hostname>.cfg` is used
 instead when present, and is not committed. A config error (a bad condition, an unknown device) stops nettmon at start,
 saying which line.
 

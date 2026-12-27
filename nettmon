@@ -49,12 +49,21 @@
 // wifi-status.js reads the same lines, so the list is one place: the APs a swap changes (the Edimax and the TP-Link
 // EAP653 standing in for it) are swapped by commenting one out and the other in, here.
 //
+// A link's view of the internet, from connmon on the hosts behind it (their internet probes: an HTTP request out, every few
+// minutes, on <connect-topic>/<host>/connectivity - or, from an older connmon, among its events on <connect-topic>/<host>):
+//
+//   connect.<group>.<name>=<host> ...     connect.links.stolpe=vader adsb iotgate bastu
+//
+// adds to that check's values, from the probes heard within connect-stale (default 15m): latency_ms, the best of those that
+// answered (one slow host doesn't make a slow link), latency_at (unix s: when), probes (how many were heard) and answered (how
+// many of them got an answer; none: latency_at the newest). Shown, not yet checked: the check's state is its expectation's.
+//
 // Changes (a device's reachability, a reboot, battery, a port's link or PoE, each check's state, an AP's
 // reachability) go to the journal.
 //
 //   Usage:
 //     nettmon [<config>]          poll forever (default config /etc/default/nettmon)
-//     nettmon [<config>] --once   one round, printed as JSON rather than published
+//     nettmon [<config>] --once   one round, printed as JSON rather than published (without connmon's probes)
 //
 // Config: plain key=value, see nettmon.cfg.
 
@@ -138,6 +147,15 @@ const WIFI = Object.entries(cfg)
         return { label: k.slice('wifi.'.length), host, kind, rssi: flags.includes('rssi') };
     });
 const WIFI_INTERVAL = (Number(cfg['wifi-interval']) || 300) * 1000;
+const CONNECT_TOPIC = cfg['connect-topic'] || 'system/connect';
+const CONNECT_STALE = unitValue(cfg['connect-stale'] || '15m', DURATION) || 900;
+const CONNECT = Object.entries(cfg)
+    .filter(([k, v]) => k.startsWith('connect.') && v)
+    .map(([k, v]) => {
+        const m = /^connect\.([a-z0-9_-]+\.[a-z0-9_-]+)$/.exec(k);
+        if (!m) fail(`${k}: not connect.<group>.<name>`);
+        return { id: m[1], hosts: v.split(/\s+/).filter(Boolean) };
+    });
 if (!DEVICES.length) fail('no device.<label>=<host> lines');
 const LABELS = new Set(DEVICES.map((d) => d.label));
 
@@ -187,6 +205,7 @@ const EXPECT = Object.entries(cfg)
         if (!parts.length || parts.some((p) => !p.conds.length)) fail(`${k}: needs <device>[:<port>] and at least one condition (each subject)`);
         return { id: `${m[1]}.${m[2]}`, group: m[1], name: m[2], subject: parts[0].subject, parts };
     });
+for (const c of CONNECT) if (!EXPECT.some((e) => e.id === c.id)) fail(`connect.${c.id}: no expect.${c.id}`);
 
 // ---------------------------------------------------------------- state
 
@@ -317,6 +336,38 @@ function test(c, obj, subject, now) {
     return ok ? null : `${c.field} is ${fmt(c.field, v)} (expected ${c.op === '==' ? '' : c.op}${c.raw})`;
 }
 
+// ---------------------------------------------------------------- connmon's probes
+
+// each host's latest probe: host -> { at (unix s), success, latency_ms }
+const probes = {};
+function onConnect(host, payload) {
+    let e;
+    try {
+        e = JSON.parse(payload.toString());
+    } catch {
+        return;
+    }
+    if (!e || e.event !== 'connectivity' || !Number.isFinite(e.timestamp)) return; // its other events (heartbeat, upnp, ...)
+    if (probes[host] && probes[host].at >= e.timestamp) return; // the same one, from its other topic
+    // its latency, or from its message, as an older connmon gives it: "... (HTTP 200, 149.957ms, 677 bytes)"
+    const ms = Number.isFinite(e.latency_ms) ? e.latency_ms : Number((/([\d.]+)\s*ms\b/.exec(e.message || '') || [])[1]);
+    probes[host] = { at: e.timestamp, success: e.success === true, latency_ms: Number.isFinite(ms) ? ms : null };
+}
+// a check's values from the probes behind it (fresh ones only); none heard: nothing
+function connectValues(id, now) {
+    const c = CONNECT.find((x) => x.id === id);
+    if (!c) return {};
+    const heard = c.hosts.map((h) => probes[h]).filter((p) => p && now - p.at <= CONNECT_STALE);
+    if (!heard.length) return {};
+    const answered = heard.filter((p) => p.success && p.latency_ms != null);
+    const best = answered.reduce((b, p) => (!b || p.latency_ms < b.latency_ms ? p : b), null);
+    return {
+        ...(best ? { latency_ms: Math.round(best.latency_ms), latency_at: best.at } : { latency_at: Math.max(...heard.map((p) => p.at)) }),
+        probes: heard.length,
+        answered: answered.length,
+    };
+}
+
 const RANK = { ok: 0, degraded: 1, down: 2 };
 const worst = (states) => states.reduce((w, s) => (RANK[s] > RANK[w] ? s : w), 'ok');
 const checkWas = {}; // id -> { state, since }
@@ -344,6 +395,8 @@ function evaluate(states) {
         // several subjects: the worst of them, and its problems (the others' follow from it, or wait their turn)
         const state = worst(results.map((r) => r.state));
         const problems = results.filter((r) => r.state === state).flatMap((r) => r.problems);
+        const connected = connectValues(e.id, now); // the hosts behind it: their view of the internet (shown, not checked)
+        if (Object.keys(connected).length) values = { ...(values || {}), ...connected };
         const was = checkWas[e.id];
         const since = was && was.state === state ? was.since : localTime();
         checkWas[e.id] = { state, since };
@@ -505,9 +558,24 @@ async function main() {
         reconnectPeriod: 5000,
         will: { topic: `${TOPIC}/status`, payload: 'offline', retain: true, qos: 1 },
     });
+    // connmon's probes from the hosts behind the links: each under its own event, and an older connmon's among its others
+    const connectHosts = [...new Set(CONNECT.flatMap((c) => c.hosts))];
+    const connectTopics = new Map(
+        connectHosts.flatMap((h) => [
+            [`${CONNECT_TOPIC}/${h}/connectivity`, h],
+            [`${CONNECT_TOPIC}/${h}`, h],
+        ])
+    );
+    client.on('message', (topic, payload) => {
+        const host = connectTopics.get(topic);
+        if (host) onConnect(host, payload);
+    });
     client.on('connect', () => {
         client.publish(`${TOPIC}/status`, 'online', { retain: true, qos: 1 });
-        console.log(`nettmon: connected to ${BROKER}, publishing ${TOPIC}/... every ${INTERVAL / 1000}s for ${DEVICES.map((d) => d.label).join(', ')}; ${EXPECT.length} expectations`);
+        if (connectTopics.size) client.subscribe([...connectTopics.keys()], { qos: 0 });
+        console.log(
+            `nettmon: connected to ${BROKER}, publishing ${TOPIC}/... every ${INTERVAL / 1000}s for ${DEVICES.map((d) => d.label).join(', ')}; ${EXPECT.length} expectations${CONNECT.length ? `; connmon's probes for ${CONNECT.map((c) => `${c.id} (${c.hosts.join(', ')})`).join(', ')}` : ''}`
+        );
     });
     client.on('error', (e) => console.error(`nettmon: mqtt: ${e.message}`));
     const stop = () => {
