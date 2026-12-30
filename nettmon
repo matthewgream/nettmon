@@ -6,7 +6,7 @@
 // sensors, ports, PoE, counters; no credentials, and SwOS answers too) and publishes, retained:
 //
 //   <topic>/devices/<host>   each device's state and its ports': link, speed, PoE, traffic, errors, supply
-//   <topic>/summary          each expectation (below), met or not, and each group's state: ok, degraded, down
+//   <topic>/summary          each expectation (below), met or not, and each group's state: ok, unknown, degraded, down
 //   <topic>/status           online, or offline (the will) once nettmon has gone
 //   <topic>/wifi             the APs' radios and clients, every <wifi-interval> s (default 300), if wifi.<label> is set
 //
@@ -26,10 +26,12 @@
 //   <port>     its name, or #<ifIndex> for a name with spaces
 //
 // A failed reachable or link is down (the thing is gone); any other failure is degraded (it works, but not
-// as it should). A device that does not answer makes all its expectations down; with several subjects, the
-// check is the worst of them (and its problems, the worst one's). A group is its worst expectation, the whole its
-// worst group. A check's values: the fields its conditions read, and a port's rx_bps and tx_bps always (to show
-// its traffic both ways). Failures describe themselves, in each check's "problem":
+// as it should). A device that does not answer is down where it's expected to (reachable==true), and anything else
+// read through it is unknown: not seen, so not known to be wrong (a switch that doesn't answer says nothing of what's
+// on its ports - one hung switch is its own check down, not every device behind it as well). With several subjects,
+// the check is the worst of them, ok < unknown < degraded < down (and its problems, the worst one's). A group is its
+// worst expectation, the whole its worst group. A check's values: the fields its conditions read, and a port's
+// rx_bps and tx_bps always (to show its traffic both ways). Failures describe themselves, in each check's "problem":
 //
 //   { "id": "links.ulrikashus", "group": "links", "name": "ulrikashus", "subject": "rbpro:uplink-ulrikashus",
 //     "ok": false, "state": "degraded", "since": "2026-11-25 11:02:30",
@@ -287,7 +289,7 @@ const SPAN = Math.max(WINDOW, ...EXPECT.flatMap((e) => e.parts.flatMap((p) => p.
 // an expectation's subject (one of its parts): the device, or its port
 function subjectOf(part, byLabel) {
     const dev = byLabel[part.label];
-    if (!dev || !dev.reachable) return { problem: `${part.label} unreachable${dev && dev.error ? `: ${dev.error}` : ''}` };
+    if (!dev || !dev.reachable) return { problem: `${part.label} unreachable${dev && dev.error ? `: ${dev.error}` : ''}`, unreachable: true };
     if (!part.port) return { obj: dev };
     const port = part.port.startsWith('#') ? dev.ports.find((p) => p.index === Number(part.port.slice(1))) : dev.ports.find((p) => p.name === part.port);
     return port ? { obj: port } : { problem: `no port ${part.port} on ${part.label}` };
@@ -368,7 +370,7 @@ function connectValues(id, now) {
     };
 }
 
-const RANK = { ok: 0, degraded: 1, down: 2 };
+const RANK = { ok: 0, unknown: 1, degraded: 2, down: 3 }; // unknown: not seen (its device not answering), so not known to be wrong
 const worst = (states) => states.reduce((w, s) => (RANK[s] > RANK[w] ? s : w), 'ok');
 const checkWas = {}; // id -> { state, since }
 
@@ -379,8 +381,9 @@ function evaluate(states) {
     const checks = EXPECT.map((e) => {
         let values;
         const results = e.parts.map((part) => {
-            const { obj, problem } = subjectOf(part, byLabel);
-            if (!obj) return { state: 'down', problems: [problem] };
+            const { obj, problem, unreachable } = subjectOf(part, byLabel);
+            // a device not answering: down where it's expected to answer, and what's read through it otherwise not known
+            if (!obj) return { state: unreachable && !part.conds.some((c) => c.field === 'reachable') ? 'unknown' : 'down', problems: [problem] };
             values = values || {};
             for (const c of part.conds) {
                 if (obj[c.field] !== undefined) values[c.field] = obj[c.field];

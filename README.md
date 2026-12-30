@@ -71,9 +71,13 @@ expect.wifi.rb911g=rb911g reachable==true uptime>15m rb911g:uplink-mormorshus li
 - `<port>` is its name, or `#<ifIndex>` for a name with spaces.
 
 A failed `reachable` or `link` is **down** (the thing is gone); any other failure is **degraded** (it works, but not
-as it should: a slow link, no traffic, errors, low power, a reboot). A device that does not answer makes all its
-expectations down. With several subjects, a check is the worst of them, with that one's problems (and `subjects`,
-all of them; `subject` stays the first). A group is its worst expectation, the whole its worst group:
+as it should: a slow link, no traffic, errors, low power, a reboot). A device that does not answer is **down** where
+it's expected to answer (`reachable==true`), and anything else read through it is **unknown**: not seen, so not known
+to be wrong. A switch that doesn't answer says nothing of what's on its ports, so one hung switch is its own check
+down, not every device behind it as well (2026-12-30: a CRS112 whose management hung for six hours, while it switched
+on as normal, made eight checks down every time it missed a poll). With several subjects, a check is the worst of
+them, ok < unknown < degraded < down, with that one's problems (and `subjects`, all of them; `subject` stays the
+first). A group is its worst expectation, the whole its worst group:
 
 ```json
 { "timestamp": 1795600070, "state": "degraded",
@@ -161,7 +165,8 @@ alert.13.details=problem,subject
 ```
 
 and the same for `degraded` with a longer hold, `alert.12` on `system/network/devices/+`'s `on_battery`, and a
-`topic.N` watch on `system/network/summary`, which goes quiet only if nettmon stops.
+`topic.N` watch on `system/network/summary`, which goes quiet only if nettmon stops. `unknown` raises nothing: the
+device that isn't answering is down in its own check, and that's the alert.
 
 ## Configuration
 
